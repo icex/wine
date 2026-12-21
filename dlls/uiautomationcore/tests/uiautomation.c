@@ -31,6 +31,7 @@
 
 static HRESULT (WINAPI *pUiaProviderFromIAccessible)(IAccessible *, LONG, DWORD, IRawElementProviderSimple **);
 static HRESULT (WINAPI *pUiaDisconnectProvider)(IRawElementProviderSimple *);
+static HRESULT (WINAPI *pUiaDisconnectAllProviders)(void);
 
 struct str_id_pair {
     int id;
@@ -18632,6 +18633,21 @@ static void launch_test_process(const char *name, const char *test_name)
     wait_child_process(&proc);
 }
 
+static void test_UiaDisconnectAllProviders(void)
+{
+    HRESULT hr;
+
+    if (!pUiaDisconnectAllProviders)
+    {
+        win_skip("UiaDisconnectAllProviders not exported by uiautomationcore.dll\n");
+        return;
+    }
+
+    /* With no providers connected there is nothing to disconnect. */
+    hr = pUiaDisconnectAllProviders();
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+}
+
 START_TEST(uiautomation)
 {
     HMODULE uia_dll = LoadLibraryA("uiautomationcore.dll");
@@ -18651,7 +18667,10 @@ START_TEST(uiautomation)
     FreeLibrary(hModuleImm32);
 
     if (uia_dll)
+    {
         pUiaDisconnectProvider = (void *)GetProcAddress(uia_dll, "UiaDisconnectProvider");
+        pUiaDisconnectAllProviders = (void *)GetProcAddress(uia_dll, "UiaDisconnectAllProviders");
+    }
 
     argc = winetest_get_mainargs(&argv);
     if (argc == 3)
@@ -18670,6 +18689,7 @@ START_TEST(uiautomation)
     }
 
     test_UiaClientsAreListening();
+    test_UiaDisconnectAllProviders();
     test_UiaHostProviderFromHwnd();
     test_uia_reserved_value_ifaces();
     test_UiaLookupId();
