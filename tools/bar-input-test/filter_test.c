@@ -73,6 +73,39 @@ static const BYTE six_axes[] =
     0xc0,
 };
 
+/* As bus_sdl.c describes a device without a mapping: a joystick, with the kind of device in it */
+#define SDL_AXIS( usage ) 0x05,0x01, 0x09,usage, 0x16,0x00,0x80, 0x26,0xff,0x7f, 0x75,0x20, 0x95,0x01, 0x81,0x02
+#define SDL_BUTTONS 0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02, 0xc0, 0xc0
+static const BYTE sdl_joystick[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x05,0x01, 0x09,0x04, 0xa1,0x00, 0x85,0x01,
+    SDL_AXIS( 0x30 ), SDL_AXIS( 0x31 ), SDL_AXIS( 0x32 ), SDL_AXIS( 0x33 ), SDL_AXIS( 0x34 ), SDL_AXIS( 0x35 ), SDL_BUTTONS
+};
+static const BYTE sdl_flight_stick[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x05,0x02, 0x09,0x01, 0xa1,0x00, 0x85,0x01,
+    SDL_AXIS( 0x30 ), SDL_AXIS( 0x31 ), SDL_AXIS( 0x32 ), SDL_AXIS( 0x33 ), SDL_AXIS( 0x34 ), SDL_AXIS( 0x35 ), SDL_BUTTONS
+};
+static const BYTE sdl_wheel[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x05,0x02, 0x09,0x02, 0xa1,0x00, 0x85,0x01,
+    SDL_AXIS( 0x30 ), SDL_AXIS( 0x31 ), SDL_AXIS( 0x32 ), SDL_AXIS( 0x35 ), SDL_BUTTONS
+};
+/* the same axes, when SDL doesn't say that it is a wheel */
+static const BYTE sdl_g920[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x05,0x01, 0x09,0x04, 0xa1,0x00, 0x85,0x01,
+    SDL_AXIS( 0x30 ), SDL_AXIS( 0x31 ), SDL_AXIS( 0x32 ), SDL_AXIS( 0x35 ), SDL_BUTTONS
+};
+
+/* A wheel with pedals on the simulation page: X, accelerator, brake */
+static const BYTE pedals[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x09,0x30, 0x15,0x00, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x01, 0x81,0x02,
+    0x05,0x02, 0x09,0xc4, 0x09,0xc5, 0x95,0x02, 0x81,0x02,
+    0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02, 0xc0,
+};
+
 static const BYTE mouse[] =
 {
     0x05,0x01, 0x09,0x02, 0xa1,0x01, 0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02,
@@ -236,6 +269,83 @@ static void test_six_axes(void)
     pad_filter_destroy( filter );
 }
 
+/* What the game sees of 'state' while paused, after the pad was first heard of with 'first', and after resuming
+ * with 'state' still there */
+static void check_pause( int line, const BYTE *descriptor, ULONG descriptor_size, UINT vid, UINT pid, const void *first,
+                         const void *state, const void *paused, const void *resumed, UINT size )
+{
+    struct pad_filter *filter = create( descriptor, descriptor_size, vid, pid );
+    BYTE report[64];
+
+    if (!filter) { ok( 0, "line %d: no filter", line ); return; }
+    pad_filter_learn( filter, *(const BYTE *)first == 1 ? 1 : 0, first, size );
+    memcpy( report, state, size );
+    pad_filter_learn( filter, *report == 1 ? 1 : 0, report, size );
+    pad_filter_release( filter, *report == 1 ? 1 : 0, report, size );
+    (expect)( line, report, paused, size );
+    memcpy( report, state, size );
+    pad_filter_hold( filter, *report == 1 ? 1 : 0, report, size );
+    pad_filter_apply( filter, *report == 1 ? 1 : 0, report, size );
+    (expect)( line, report, resumed, size );
+    pad_filter_destroy( filter );
+}
+#define check_pause( d, vid, pid, first, state, paused, resumed, size ) \
+    check_pause( __LINE__, d, sizeof(d), vid, pid, first, state, paused, resumed, size )
+
+#include <pshpack1.h>
+struct sdl_report { BYTE id; LONG axes[6]; BYTE buttons; };
+struct sdl_wheel_report { BYTE id; LONG axes[4]; BYTE buttons; };
+#include <poppack.h>
+
+/* axes that are not the sticks and triggers of a gamepad */
+static void test_axes_without_rest(void)
+{
+    /* every axis of a flight stick centred: X Y Z RX RY RZ slider buttons */
+    check_pause( six_axes, 0x1234, 1, "\x80\x80\x80\x80\x80\x80\x33\x00", "\x80\x80\x80\x80\x80\x80\x33\x00",
+                 "\x80\x80\x80\x80\x80\x80\x33\x00", "\x80\x80\x80\x80\x80\x80\x33\x00", 8 );
+    /* and pushed, also into the corner where a pair looks like triggers */
+    check_pause( six_axes, 0x1234, 1, "\x80\x80\x80\x80\x80\x80\x33\x00", "\x00\xff\x00\x80\x80\x00\x33\x01",
+                 "\x80\x80\x80\x80\x80\x80\x33\x00", "\x00\xff\x00\x80\x80\x00\x33\x00", 8 );
+    /* a throttle at zero, then moved, and the twist */
+    check_pause( six_axes, 0x1234, 1, "\x80\x80\x00\x80\x80\x80\x33\x00", "\x80\x80\x00\x80\x80\x80\x33\x00",
+                 "\x80\x80\x00\x80\x80\x80\x33\x00", "\x80\x80\x00\x80\x80\x80\x33\x00", 8 );
+    check_pause( six_axes, 0x1234, 1, "\x80\x80\x00\x80\x80\x80\x33\x00", "\x80\x80\xc0\xff\x80\xff\x33\x00",
+                 "\x80\x80\xc0\x80\x80\x80\x33\x00", "\x80\x80\xc0\xff\x80\xff\x33\x00", 8 );
+    check_pause( six_axes, 0x1234, 1, "\x80\x80\x00\x80\x80\x80\x33\x00", "\x80\x80\x00\x80\x80\x00\x33\x00",
+                 "\x80\x80\x00\x80\x80\x80\x33\x00", "\x80\x80\x00\x80\x80\x00\x33\x00", 8 );
+    /* pedals at their maximum when released, then the accelerator floored */
+    check_pause( pedals, 0x1234, 2, "\x80\xff\xff\x00", "\x80\xff\xff\x00", "\x80\xff\xff\x00", "\x80\xff\xff\x00", 4 );
+    check_pause( pedals, 0x1234, 2, "\x80\xff\xff\x00", "\x10\x00\xff\x01", "\x80\x00\xff\x00", "\x10\x00\xff\x00", 4 );
+
+    {
+        static const struct sdl_report centred = {1}, throttle = {1, {0, 0, -32768}}, triggers = {1, {0, 0, -32768, 0, 0, -32768}};
+        static const struct sdl_report all = {1, {-32768, 32767, 20000, 9000, 30000, 32767}, 1};
+        static const struct sdl_report all_up = {1, {-32768, 32767, 20000, 9000, 30000, 32767}};
+        static const struct sdl_report all_left = {1, {0, 0, 20000}}, no_triggers = {1, {-32768, 32767, -32768, 9000, 30000, -32768}};
+
+        check_pause( sdl_joystick, 0x1234, 3, &centred, &centred, &centred, &centred, sizeof(centred) );
+        check_pause( sdl_joystick, 0x1234, 3, &centred, &all, &centred, &all_up, sizeof(centred) );
+        check_pause( sdl_joystick, 0x1234, 3, &throttle, &throttle, &throttle, &throttle, sizeof(centred) );
+        check_pause( sdl_joystick, 0x1234, 3, &throttle, &all, &all_left, &all_up, sizeof(centred) );
+        check_pause( sdl_flight_stick, 0x1234, 3, &throttle, &all, &all_left, &all_up, sizeof(centred) );
+        /* a gamepad that SDL does not know: triggers go to zero and are held */
+        check_pause( sdl_joystick, 0x1234, 3, &triggers, &all, &triggers, &no_triggers, sizeof(centred) );
+        /* two levers at zero on a flight stick are not triggers */
+        check_pause( sdl_flight_stick, 0x1234, 3, &triggers, &all_up, &((struct sdl_report){1, {0, 0, 20000, 0, 0, 32767}}),
+                     &all_up, sizeof(centred) );
+    }
+    {
+        static const struct sdl_wheel_report rest = {1, {0, 32767, 32767, 32767}};
+        static const struct sdl_wheel_report turn = {1, {-20000, -32768, 1000, 32767}, 1};
+        static const struct sdl_wheel_report turn_paused = {1, {0, -32768, 1000, 32767}}, turn_up = {1, {-20000, -32768, 1000, 32767}};
+
+        check_pause( sdl_wheel, 0x1234, 4, &rest, &rest, &rest, &rest, sizeof(rest) );
+        check_pause( sdl_wheel, 0x1234, 4, &rest, &turn, &turn_paused, &turn_up, sizeof(rest) );
+        check_pause( sdl_g920, 0x046d, 0xc262, &rest, &rest, &rest, &rest, sizeof(rest) );
+        check_pause( sdl_g920, 0x046d, 0xc262, &rest, &turn, &turn_paused, &turn_up, sizeof(rest) );
+    }
+}
+
 int main(void)
 {
     HMODULE hidparse = LoadLibraryA( "C:\\windows\\system32\\drivers\\hidparse.sys" );
@@ -249,6 +359,7 @@ int main(void)
     test_dualsense();
     test_xbox_bluetooth();
     test_six_axes();
+    test_axes_without_rest();
     ok( !create( mouse, sizeof(mouse), 0x1234, 0x0002 ), "a mouse is a gamepad" );
 
     printf( "filter_test: %d failed\n", failures );

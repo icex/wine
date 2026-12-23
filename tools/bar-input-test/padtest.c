@@ -129,8 +129,8 @@ static void poll_dinput( HWND hwnd )
         report( "dinput", "none", last, FALSE );
         return;
     }
-    pos = state + sprintf( state, "x=%ld y=%ld z=%ld rx=%ld ry=%ld rz=%ld pov=%ld buttons=", js.lX, js.lY, js.lZ, js.lRx,
-                           js.lRy, js.lRz, js.rgdwPOV[0] );
+    pos = state + sprintf( state, "x=%ld y=%ld z=%ld rx=%ld ry=%ld rz=%ld slider=%ld pov=%ld buttons=", js.lX, js.lY, js.lZ, js.lRx,
+                           js.lRy, js.lRz, js.rglSlider[0], js.rgdwPOV[0] );
     for (i = 0; i < 20; i++) *pos++ = js.rgbButtons[i] ? '1' : '0';
     *pos = 0;
     report( "dinput", state, last, FALSE );

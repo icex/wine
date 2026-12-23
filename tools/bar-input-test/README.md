@@ -10,8 +10,12 @@ releases and holds the controls. Nothing here is built with Wine.
   missing or broken file, and the pad unplugged and plugged again. One bus per
   run: `sdl`, `evdev` (the pad of Steam Input) or `hidraw`. `--cost` measures
   processor time instead, `--trace` shows which bus Wine used.
+  `hidraw-stick`, `sdl-stick` and `sdl-wheel` plug in a joystick, a flight stick
+  and a wheel instead: throttles and pedals have no rest position that the
+  driver could know, so they stay where they are during the pause.
 - `filter_test.c` checks `pad_filter.c` against the reports of DualShock 4,
-  DualSense and Xbox pads over Bluetooth, written from their documented layout.
+  DualSense and Xbox pads over Bluetooth, written from their documented layout,
+  and of sticks and wheels.
 
 They need a Wine tree or runtime with the `winebus` to test, and run as root in a
 container with its own `/dev`, so that Wine finds no real device. Never pass

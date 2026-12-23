@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The in-game bar has the controller: check that a Windows program sees nothing of it.
 
-    run.py --wine <runtime>/files --exe padtest.exe --bus sdl|evdev|hidraw [--cost]
+    run.py --wine <runtime>/files --exe padtest.exe --bus sdl|evdev|hidraw|hidraw-stick|sdl-stick|sdl-wheel [--cost]
 
 Plugs a virtual pad (virtual_pad.py) into a private /dev, runs padtest.exe in a
 new prefix on a private X server, and plays the overlay's part by writing the
@@ -132,20 +132,23 @@ class Bus:
 
     def __init__(self, name, session, env):
         self.name = name
-        self.plug = virtual_pad.BUSES[name]
+        self.is_stick = name in virtual_pad.STICKS
+        self.plug = {**virtual_pad.BUSES, **virtual_pad.STICKS}[name]
         self.pad = self.plug()
         self.program = Program(session, env)
         # a plain HID pad has no XInput slot, and GameInput finds pads through XInput
-        self.apis = ["dinput", "hid", "raw"] + (["hidget"] if name == "hidraw" else ["xinput", "gameinput"])
+        self.apis = ["dinput", "hid", "raw"] + (
+            ["hidget"] if name.startswith("hidraw") else [] if self.is_stick else ["xinput", "gameinput"])
         self.rest = {}
 
     def wait_ready(self):
         """Press and release until every api has reported, then take that as the pad at rest."""
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
-            self.pad.set(a=1, lt=1, lx=1)
+            # a stick shows what its axes are by where they are first seen, so don't touch them
+            self.pad.set(**(dict(a=1) if self.is_stick else dict(a=1, lt=1, lx=1)))
             time.sleep(0.2)
-            self.pad.set(a=0, lt=0, lx=0)
+            self.pad.set(**(dict(a=0) if self.is_stick else dict(a=0, lt=0, lx=0)))
             time.sleep(0.2)
             if all(self.program.state.get(api, "none") != "none" for api in self.apis):
                 break
@@ -189,6 +192,89 @@ class Bus:
         """Nothing at all was reported since then, in any api."""
         lines = [line for line in self.program.since(start, self.apis) if line[2] != "none"]
         check(f"{self.name}: {what}", not lines, f"{len(lines)} lines, first {lines[:3]}")
+
+
+def stick_scenario(bus, bar):
+    """Axes without a rest position stay where they are, and nothing is stuck after the pause."""
+    pad, program = bus.pad, bus.program
+    # what stays, and what is let go
+    if bus.name == "sdl-wheel":
+        kept, released = dict(gas=0.75, brake=0.25), dict(lx=-1)
+        axes = ("lx", "gas", "brake", "clutch")
+    else:
+        kept, released = dict(throttle=0.75), dict(lx=1, ry=-1, twist=-1)
+        axes = ("lx", "ly", "throttle", "rx", "ry", "twist")
+
+    def full(axis):
+        return {axis: 1 if axis in ("gas", "brake", "clutch", "throttle") else -1}
+
+    def paused_and_back(what):
+        bar.pause()
+        time.sleep(SETTLE)
+        check(f"{bus.name}: {what}: paused", not bus.moved(), f"{program.state}, expected {bus.rest}")
+        bar.pause(0)
+        time.sleep(0.5)
+        check(f"{bus.name}: {what}: resumed", not bus.moved(), f"{program.state}, expected {bus.rest}")
+
+    paused_and_back("untouched")
+    for axis in axes:
+        # first all the way: SDL takes a first step from an end to the middle for a late start, and drops it
+        bus.arrives(f"{axis} arrives, all the way", **full(axis))
+        bus.arrives(f"{axis} arrives", **{axis: 0.5})
+    paused_and_back("after moving every axis")
+
+    # some of it held, some of it left somewhere
+    at_rest = bus.rest
+    pad.set(**kept)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: moved before the pause", bus.moved() == set(bus.apis), str(program.state))
+    bus.rest = {api: program.state[api] for api in bus.apis}
+    pad.set(a=1, **released)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: held before the pause", bus.moved() == set(bus.apis), str(program.state))
+    bar.pause()
+    time.sleep(SETTLE)
+    check(f"{bus.name}: pausing releases sticks and buttons, and leaves the others", not bus.moved(),
+          f"{program.state}, expected {bus.rest}")
+    start = time.monotonic()
+    for i in range(100):
+        pad.set(a=i % 2, **{axis: (i % 10) / 10 for axis in axes})
+        time.sleep(0.01)
+    time.sleep(SETTLE)
+    bus.silent("nothing arrives while paused", start)
+    pad.set(a=0, **{axis: 0 for axis in axes})
+    pad.set(**kept)
+    time.sleep(SETTLE)
+    bar.pause(0)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: resumed where it was left", not bus.moved(), f"{program.state}, expected {bus.rest}")
+    bus.rest = at_rest
+    for axis in kept:
+        pad.set(**{axis: 0})
+    time.sleep(SETTLE)
+    check(f"{bus.name}: back at rest", not bus.moved(), f"{program.state}, expected {bus.rest}")
+    for axis in axes:
+        bus.arrives(f"{axis} still arrives", **{axis: 0.5})
+
+    # plugged in while paused, untouched but for a button
+    bar.pause()
+    pad.unplug()
+    time.sleep(3)
+    check(f"{bus.name}: unplugged", program.state["hid"] == "none", str(program.state))
+    start = time.monotonic()
+    bus.pad = pad = bus.plug()
+    for i in range(100):
+        pad.set(a=i % 2)
+        time.sleep(0.1)
+    pad.set(a=0)
+    time.sleep(SETTLE)
+    reports = {line[2] for line in program.since(start, ["hid"]) if line[2] != "none"}
+    check(f"{bus.name}: only told to be at rest after plugging again", reports == {bus.rest["hid"]}, str(reports))
+    check(f"{bus.name}: at rest after plugging again", not bus.moved(), f"{program.state}, expected {bus.rest}")
+    bar.pause(0)
+    time.sleep(SETTLE)
+    for axis in axes:
+        bus.arrives(f"{axis} arrives after plugging again and resuming", **full(axis))
 
 
 def scenario(bus, bar):
@@ -380,7 +466,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wine", required=True)
     parser.add_argument("--exe", required=True)
-    parser.add_argument("--bus", required=True, choices=virtual_pad.BUSES)
+    parser.add_argument("--bus", required=True, choices=[*virtual_pad.BUSES, *virtual_pad.STICKS])
     parser.add_argument("--cost", action="store_true", help="only measure processor time")
     parser.add_argument("--trace", action="store_true", help="keep a +hid trace in the printed directory")
     args = parser.parse_args()
@@ -423,7 +509,7 @@ def main():
         cost(bus, "bar enabled")
     else:
         print("at rest:", *(f"\n     {api}: {state}" for api, state in bus.rest.items()))
-        scenario(bus, bar)
+        (stick_scenario if bus.is_stick else scenario)(bus, bar)
         keyboard(bus.program, bar)
     bus.pad.unplug()
     session.stop_wine()
