@@ -27,10 +27,19 @@
 
 enum control_type
 {
+    CONTROL_LEFT,    /* an axis with no known rest position, such as a throttle or a pedal: left where it is */
     CONTROL_FREE,    /* sticks, balls, gyroscope: released on pause, never held */
     CONTROL_BUTTON,  /* pressed when different from its rest value */
     CONTROL_HAT,     /* pressed when inside its logical range */
     CONTROL_TRIGGER, /* pressed when away from its rest value */
+};
+
+enum pad_type
+{
+    PAD_JOYSTICK, /* anything, many gamepads say this too */
+    PAD_GAMEPAD,
+    PAD_WHEEL,
+    PAD_FLIGHT,   /* flight sticks and throttles */
 };
 
 /* an axis that is a trigger on some pads and a stick on others */
@@ -47,6 +56,7 @@ struct control
     enum axis_pair pair;
     USAGE usage; /* of an axis */
     BYTE id;
+    BOOL unseen; /* an axis whose type is told by where the pad first has it */
     BOOL held;
     UINT bit;   /* from the start of the report, as the bus sends it */
     UINT size;
@@ -58,7 +68,8 @@ struct control
 struct pad_filter
 {
     BOOL has_ids;
-    BOOL learned;
+    BOOL learned; /* the type of every axis is final */
+    BOOL no_triggers;
     BOOL sony_bluetooth; /* DualShock 4 or DualSense, reports 0x11 - 0x19 and 0x31 end with a checksum */
     UINT count;
     UINT capacity;
@@ -104,6 +115,7 @@ static BOOL control_is_pressed( const struct control *control, const BYTE *repor
 
     switch (control->type)
     {
+    case CONTROL_LEFT: return FALSE;
     case CONTROL_FREE: return FALSE;
     case CONTROL_BUTTON: return value != control->rest;
     case CONTROL_HAT: return value >= control->min && value <= control->max;
@@ -154,7 +166,8 @@ static BOOL is_button_page( USAGE page )
     }
 }
 
-static BOOL add_value( struct pad_filter *filter, const struct hid_value_caps *caps, USAGE usage, UINT bit )
+static BOOL add_value( struct pad_filter *filter, const struct hid_value_caps *caps, USAGE usage, UINT bit,
+                       enum pad_type type )
 {
     LONG min = caps->logical_min, max = caps->logical_max;
     struct control *control;
@@ -167,7 +180,9 @@ static BOOL add_value( struct pad_filter *filter, const struct hid_value_caps *c
 
     if (caps->usage_page == HID_USAGE_PAGE_SIMULATION)
     {
-        /* the triggers of an Xbox pad over Bluetooth. Throttles and rudders are left where they are */
+        /* The triggers of an Xbox pad over Bluetooth. Throttles and rudders are left where they are,
+         * and so are pedals, because many are at their maximum when nobody touches them. */
+        if (type != PAD_GAMEPAD) return TRUE;
         if (usage != HID_USAGE_SIMULATION_ACCELERATOR && usage != HID_USAGE_SIMULATION_BRAKE) return TRUE;
         return !!add_control( filter, CONTROL_TRIGGER, caps->report_id, bit, caps->bit_size, min, max, min );
     }
@@ -192,6 +207,16 @@ static BOOL add_value( struct pad_filter *filter, const struct hid_value_caps *c
         control->usage = usage;
         if (usage == HID_USAGE_GENERIC_Z || usage == HID_USAGE_GENERIC_RZ) control->pair = AXIS_Z_RZ;
         if (usage == HID_USAGE_GENERIC_RX || usage == HID_USAGE_GENERIC_RY) control->pair = AXIS_RX_RY;
+        if (type == PAD_WHEEL)
+        {
+            /* X is the wheel, the others are pedals. Either end can be their rest position. */
+            if (usage != HID_USAGE_GENERIC_X) control->type = CONTROL_LEFT;
+        }
+        else if (type == PAD_FLIGHT || control->pair != AXIS_KNOWN)
+        {
+            control->type = CONTROL_LEFT;
+            control->unseen = TRUE;
+        }
         return TRUE;
 
     default: /* sliders and dials have no rest position */
@@ -199,7 +224,7 @@ static BOOL add_value( struct pad_filter *filter, const struct hid_value_caps *c
     }
 }
 
-static BOOL add_caps( struct pad_filter *filter, const struct hid_value_caps *caps )
+static BOOL add_caps( struct pad_filter *filter, const struct hid_value_caps *caps, enum pad_type type )
 {
     UINT i, bit = caps->start_byte * 8 + caps->start_bit;
 
@@ -214,7 +239,7 @@ static BOOL add_caps( struct pad_filter *filter, const struct hid_value_caps *ca
 
         if (!(caps->flags & HID_VALUE_CAPS_IS_BUTTON))
         {
-            if (!add_value( filter, caps, usage, bit )) return FALSE;
+            if (!add_value( filter, caps, usage, bit, type )) return FALSE;
         }
         else if (is_button_page( caps->usage_page ))
         {
@@ -298,7 +323,7 @@ static void sony_update_checksum( const struct pad_filter *filter, BYTE id, BYTE
     for (i = 0; i < 4; i++) report[length - 4 + i] = crc >> (i * 8);
 }
 
-/* one pair is the triggers, the other is the second stick */
+/* one pair is the triggers, the other is the second stick. With AXIS_KNOWN there are no triggers. */
 static void set_trigger_pair( struct pad_filter *filter, enum axis_pair pair )
 {
     struct control *control, *end = filter->controls + filter->count;
@@ -306,27 +331,50 @@ static void set_trigger_pair( struct pad_filter *filter, enum axis_pair pair )
     for (control = filter->controls; control != end; control++)
     {
         if (control->pair == AXIS_KNOWN) continue;
+        control->unseen = FALSE;
         control->type = control->pair == pair ? CONTROL_TRIGGER : CONTROL_FREE;
         control->rest = control->pair == pair ? control->min : control_centre( control );
     }
 }
 
-/* whether all the axes of a pair are close to their centre */
-static BOOL is_pair_centred( const struct pad_filter *filter, enum axis_pair pair, BYTE id, const BYTE *report, ULONG length )
+static BOOL is_near( const struct control *control, const BYTE *report, LONG position )
+{
+    LONG64 distance = (LONG64)control_get( control, report ) - position, range = (LONG64)control->max - control->min;
+    return distance <= range / 8 && distance >= -range / 8;
+}
+
+/* whether a pair can still turn out to be the triggers: both axes are there, and none was first seen centred */
+static BOOL may_be_triggers( const struct pad_filter *filter, enum axis_pair pair )
 {
     const struct control *control, *end = filter->controls + filter->count;
-    BOOL found = FALSE;
+    UINT count = 0;
+
+    if (filter->no_triggers) return FALSE;
+    for (control = filter->controls; control != end; control++)
+    {
+        if (control->pair != pair) continue;
+        if (control->type == CONTROL_FREE) return FALSE;
+        count++;
+    }
+    return count == 2;
+}
+
+/* whether all the axes of a pair are close to their centre, or to their minimum */
+static BOOL is_pair_near( const struct pad_filter *filter, enum axis_pair pair, BOOL centre, BYTE id,
+                          const BYTE *report, ULONG length )
+{
+    const struct control *control, *end = filter->controls + filter->count;
+    UINT count = 0;
 
     for (control = filter->controls; control != end; control++)
     {
-        LONG64 distance, range = (LONG64)control->max - control->min;
-        if (control->pair != pair || !control_fits( control, id, length )) continue;
-        distance = (LONG64)control_get( control, report ) - control_centre( control );
-        if (distance > range / 8 || distance < -range / 8) return FALSE;
-        found = TRUE;
+        if (control->pair != pair) continue;
+        if (!control_fits( control, id, length )) return FALSE;
+        if (!is_near( control, report, centre ? control_centre( control ) : control->min )) return FALSE;
+        count++;
     }
 
-    return found;
+    return count == 2;
 }
 
 static BOOL is_pad_usage( USAGE page, USAGE usage )
@@ -337,10 +385,25 @@ static BOOL is_pad_usage( USAGE page, USAGE usage )
            usage == HID_USAGE_GENERIC_MULTI_AXIS_CONTROLLER;
 }
 
+static enum pad_type get_pad_type( const HIDP_COLLECTION_DESC *collection, const struct hid_value_caps *caps, UINT vid, UINT pid )
+{
+    if (vid == 0x046d && pid == 0xc262) return PAD_WHEEL; /* Logitech G920, bus_sdl.c has its pedals on Y, Z and RZ */
+
+    /* the SDL bus has a joystick, with one of these in it */
+    if (caps->link_usage_page == HID_USAGE_PAGE_SIMULATION || collection->UsagePage == HID_USAGE_PAGE_SIMULATION)
+    {
+        USAGE usage = caps->link_usage_page == HID_USAGE_PAGE_SIMULATION ? caps->link_usage : collection->Usage;
+        return usage == HID_USAGE_SIMULATION_AUTOMOBILE_SIMULATION_DEVICE ? PAD_WHEEL : PAD_FLIGHT;
+    }
+
+    if (collection->UsagePage == HID_USAGE_PAGE_GENERIC && collection->Usage == HID_USAGE_GENERIC_GAMEPAD) return PAD_GAMEPAD;
+    return PAD_JOYSTICK;
+}
+
 struct pad_filter *pad_filter_create( const HIDP_DEVICE_DESC *desc, UINT vid, UINT pid, BOOL is_hidraw )
 {
     UINT i, z_count = 0, rx_count = 0;
-    BOOL x_signed = FALSE, z_signed = FALSE;
+    BOOL x_signed = FALSE, z_signed = FALSE, is_gamepad = FALSE;
     struct pad_filter *filter;
 
     if (!desc->ReportIDsLength || !(filter = calloc( 1, sizeof(*filter) ))) return NULL;
@@ -353,10 +416,14 @@ struct pad_filter *pad_filter_create( const HIDP_DEVICE_DESC *desc, UINT vid, UI
         const struct hid_value_caps *caps, *end;
 
         if (!is_pad_usage( collection->UsagePage, collection->Usage )) continue;
+        if (collection->UsagePage == HID_USAGE_PAGE_GENERIC && collection->Usage == HID_USAGE_GENERIC_GAMEPAD)
+            is_gamepad = TRUE;
         caps = HID_INPUT_VALUE_CAPS( preparsed );
         for (end = caps + preparsed->input_caps_count; caps != end; caps++)
         {
-            if (!add_caps( filter, caps )) goto failed;
+            enum pad_type type = get_pad_type( collection, caps, vid, pid );
+            if (type == PAD_WHEEL || type == PAD_FLIGHT) filter->no_triggers = TRUE;
+            if (!add_caps( filter, caps, type )) goto failed;
             if (caps->usage_page == HID_USAGE_PAGE_GENERIC && caps->usage_min <= HID_USAGE_GENERIC_X &&
                 caps->usage_max >= HID_USAGE_GENERIC_X)
                 x_signed = caps->logical_min < 0;
@@ -374,10 +441,9 @@ struct pad_filter *pad_filter_create( const HIDP_DEVICE_DESC *desc, UINT vid, UI
         if (filter->controls[i].pair == AXIS_RX_RY) rx_count++;
     }
 
-    /* With only one of the pairs it is the second stick. With both, one of them is the triggers. */
-    if (z_count != 2 || rx_count != 2) filter->learned = TRUE;
-    else if (x_signed && !z_signed) /* signed sticks and unsigned triggers, as in our own gamepad reports */
+    if (is_gamepad && z_count == 2 && rx_count == 2 && x_signed && !z_signed)
     {
+        /* signed sticks and unsigned triggers, as in our own gamepad reports */
         set_trigger_pair( filter, AXIS_Z_RZ );
         filter->learned = TRUE;
 
@@ -386,12 +452,17 @@ struct pad_filter *pad_filter_create( const HIDP_DEVICE_DESC *desc, UINT vid, UI
             if (filter->controls[i].usage == HID_USAGE_GENERIC_Y || filter->controls[i].usage == HID_USAGE_GENERIC_RY)
                 filter->controls[i].rest = -1;
     }
-    else if (vid == 0x054c && is_hidraw)
+    else if (vid == 0x054c && is_hidraw && z_count == 2 && rx_count == 2)
     {
         set_trigger_pair( filter, AXIS_RX_RY );
         filter->learned = TRUE;
     }
-    else set_trigger_pair( filter, AXIS_Z_RZ ); /* the most common, until a report tells */
+    else if (is_gamepad && !filter->no_triggers && (z_count == 2) != (rx_count == 2))
+    {
+        /* with only one of the pairs, it is the second stick */
+        set_trigger_pair( filter, AXIS_KNOWN );
+        filter->learned = TRUE;
+    }
 
     if (vid == 0x054c && is_hidraw && !add_sony_controls( filter, pid )) goto failed;
     return filter;
@@ -418,15 +489,35 @@ BOOL pad_filter_has_controls( const struct pad_filter *filter, BYTE id )
 
 BOOL pad_filter_learn( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length )
 {
-    BOOL z_centred, rx_centred;
+    struct control *control, *end = filter->controls + filter->count;
+    BOOL unseen = FALSE;
 
     if (filter->learned) return TRUE;
 
-    z_centred = is_pair_centred( filter, AXIS_Z_RZ, id, report, length );
-    rx_centred = is_pair_centred( filter, AXIS_RX_RY, id, report, length );
-    if (z_centred == rx_centred) return FALSE; /* wait for a report with only one of them at rest */
+    /* A stick is at its centre when the pad is first heard of. An axis that isn't can be a trigger, a throttle,
+     * a lever or a pedal. */
+    for (control = filter->controls; control != end; control++)
+    {
+        if (!control->unseen) continue;
+        if (!control_fits( control, id, length )) unseen = TRUE;
+        else
+        {
+            if (is_near( control, report, control_centre( control ) )) control->type = CONTROL_FREE;
+            control->unseen = FALSE;
+        }
+    }
+    if (unseen) return FALSE;
 
-    set_trigger_pair( filter, z_centred ? AXIS_RX_RY : AXIS_Z_RZ );
+    /* triggers are a pair, both at their minimum while the second stick is centred */
+    if (may_be_triggers( filter, AXIS_Z_RZ ) && is_pair_near( filter, AXIS_Z_RZ, FALSE, id, report, length ) &&
+        is_pair_near( filter, AXIS_RX_RY, TRUE, id, report, length ))
+        set_trigger_pair( filter, AXIS_Z_RZ );
+    else if (may_be_triggers( filter, AXIS_RX_RY ) && is_pair_near( filter, AXIS_RX_RY, FALSE, id, report, length ) &&
+             is_pair_near( filter, AXIS_Z_RZ, TRUE, id, report, length ))
+        set_trigger_pair( filter, AXIS_RX_RY );
+    else if (may_be_triggers( filter, AXIS_Z_RZ ) || may_be_triggers( filter, AXIS_RX_RY ))
+        return FALSE;
+
     filter->learned = TRUE;
     return TRUE;
 }
@@ -436,7 +527,8 @@ void pad_filter_release( const struct pad_filter *filter, BYTE id, BYTE *report,
     const struct control *control, *end = filter->controls + filter->count;
 
     for (control = filter->controls; control != end; control++)
-        if (control_fits( control, id, length )) control_set( control, report, control->rest );
+        if (control->type != CONTROL_LEFT && control_fits( control, id, length ))
+            control_set( control, report, control->rest );
     sony_update_checksum( filter, id, report, length );
 }
 

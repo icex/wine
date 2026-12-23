@@ -846,8 +846,12 @@ static BOOL filter_pad_report(struct device_extension *ext, struct hid_report *r
     case PAD_STATE_PLAYING:
         break;
     case PAD_STATE_PAUSED:
-        if (known && (!ext->pad_released[id] || (ext->pad_is_new && now - ext->pad_time >= PAD_NEW_INTERVAL)))
+        if (!ext->pad_released[id] ? known || now - ext->pad_time >= PAD_NEW_INTERVAL
+                                   : ext->pad_is_new && now - ext->pad_time >= PAD_NEW_INTERVAL)
         {
+            /* an axis without a rest position stays where the game was first told it is */
+            if (ext->pad_released[id] && (copy = ext->last_reports[id]))
+                memcpy(report->buffer, copy->buffer, min(report->length, copy->length));
             pad_filter_release(ext->pad_filter, id, report->buffer, report->length);
             queue_pad_report(ext, report);
             ext->pad_released[id] = TRUE;

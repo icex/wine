@@ -21,11 +21,11 @@ extern void pad_filter_destroy( struct pad_filter *filter );
 /* whether reports with this id carry anything a player can press or move */
 extern BOOL pad_filter_has_controls( const struct pad_filter *filter, BYTE id );
 
-/* tell Z / RZ triggers from RX / RY ones, from a report the pad really sent.
- * Returns FALSE as long as it is a guess */
+/* tell sticks, triggers and axes without a rest position apart, from a report the pad really sent.
+ * Returns FALSE as long as some axis could still be a trigger, it is left where it is until then */
 extern BOOL pad_filter_learn( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length );
 
-/* buttons up, sticks centred, triggers zero */
+/* buttons up, sticks centred, triggers zero, throttles and pedals as they are */
 extern void pad_filter_release( const struct pad_filter *filter, BYTE id, BYTE *report, ULONG length );
 
 /* remember what is pressed in this report, to hide it until it is let go */
