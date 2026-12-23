@@ -7,10 +7,12 @@ UNIX_CFLAGS  = $(UDEV_CFLAGS) $(SDL2_CFLAGS)
 EXTRADLLFLAGS = -Wl,--subsystem,native
 
 SOURCES = \
+	bar_state.c \
 	bus_iohid.c \
 	bus_sdl.c \
 	bus_udev.c \
 	hid.c \
 	main.c \
+	pad_filter.c \
 	unixlib.c \
 	winebus.rc

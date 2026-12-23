@@ -40,6 +40,7 @@
 #include "wine/unixlib.h"
 
 #include "unixlib.h"
+#include "pad_filter.h"
 
 #include "initguid.h"
 DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
@@ -72,6 +73,21 @@ enum device_state
     DEVICE_STATE_REMOVED,
 };
 
+enum pad_state
+{
+    PAD_STATE_PLAYING,   /* reports go to the game untouched */
+    PAD_STATE_PAUSED,    /* the in-game bar has the pad, the game sees it at rest */
+    PAD_STATE_RELEASING, /* reports go to the game, without what is pressed since the pause */
+};
+
+/* The press that closes the bar can reach the overlay first, and get here after the bar is closed.
+ * Anything pressed this soon after, in milliseconds, was not meant for the game. */
+#define PAD_RESUME_GRACE 100
+
+/* A program opens a new pad some time after it is plugged in, and until it gets a report it can take
+ * a trigger for half pressed. Tell it that the pad is at rest this often, in milliseconds. */
+#define PAD_NEW_INTERVAL 250
+
 #define HIDRAW_FIXUP_DUALSHOCK_BT 0x1
 #define HIDRAW_FIXUP_DUALSENSE_BT 0x2
 
@@ -95,9 +111,21 @@ struct device_extension
     struct list reports;
     IRP *pending_read;
 
+    /* only with the in-game bar enabled, and for gamepads */
+    struct pad_filter *pad_filter;
+    enum pad_state pad_state;
+    struct hid_report *pad_reports[256]; /* what the pad last sent, whether or not the game saw it */
+    BOOLEAN pad_released[256]; /* the game was told that these controls are at rest */
+    BYTE pad_report_id; /* last id received */
+    BOOL pad_is_new; /* plugged in while paused */
+    ULONGLONG pad_time; /* when the game last got a report while paused, then when the pause ended */
+
     UINT32 report_fixups;
     UINT64 unix_device;
 };
+
+/* set once at startup, when Ferestre enabled its in-game bar for this game */
+static BOOL bar_enabled;
 
 static CRITICAL_SECTION device_list_cs;
 static CRITICAL_SECTION_DEBUG critsect_debug =
@@ -706,6 +734,139 @@ static BOOL deliver_next_report(struct device_extension *ext, IRP *irp)
     return TRUE;
 }
 
+static BYTE get_report_id(struct device_extension *ext, const BYTE *report)
+{
+    return ext->collection_desc.ReportIDs[0].ReportID ? report[0] : 0;
+}
+
+static struct hid_report *copy_hid_report(const struct hid_report *report)
+{
+    ULONG size = offsetof(struct hid_report, buffer[report->length]);
+    struct hid_report *copy;
+
+    if ((copy = RtlAllocateHeap(GetProcessHeap(), 0, size))) memcpy(copy, report, size);
+    return copy;
+}
+
+/* takes ownership of the report */
+static void queue_pad_report(struct device_extension *ext, struct hid_report *report)
+{
+    struct hid_report *last_report = ext->last_reports[get_report_id(ext, report->buffer)];
+    IRP *irp;
+
+    if (last_report) memcpy(last_report->buffer, report->buffer, min(last_report->length, report->length));
+    list_add_tail(&ext->reports, &report->entry);
+
+    if ((irp = pop_pending_read(ext)))
+    {
+        deliver_next_report(ext, irp);
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+    }
+}
+
+/* Follow the in-game bar opening and closing. Called with ext->cs held. */
+static void update_pad_state(struct device_extension *ext)
+{
+    struct hid_report *report, *next;
+    BOOL paused = FALSE;
+    UINT i;
+
+    winebus_call(bar_get, &paused);
+    if (paused == (ext->pad_state == PAD_STATE_PAUSED)) return;
+
+    TRACE("device %p/%#I64x %s\n", ext->device, ext->unix_device, paused ? "paused" : "resumed");
+    ext->pad_state = paused ? PAD_STATE_PAUSED : PAD_STATE_RELEASING;
+
+    ext->pad_time = GetTickCount64();
+    if (!paused) ext->pad_is_new = FALSE;
+    else
+    {
+        /* what the game did not read yet is from before the pause, but could be read long after it */
+        LIST_FOR_EACH_ENTRY_SAFE(report, next, &ext->reports, struct hid_report, entry)
+        {
+            if (!pad_filter_has_controls(ext->pad_filter, get_report_id(ext, report->buffer))) continue;
+            list_remove(&report->entry);
+            RtlFreeHeap(GetProcessHeap(), 0, report);
+        }
+
+        /* for IOCTL_HID_GET_INPUT_REPORT */
+        for (i = 0; i < ARRAY_SIZE(ext->last_reports); i++)
+            if ((report = ext->last_reports[i])) pad_filter_release(ext->pad_filter, i, report->buffer, report->length);
+        memset(ext->pad_released, 0, sizeof(ext->pad_released));
+    }
+
+    for (i = 0; i < ARRAY_SIZE(ext->pad_reports); i++)
+    {
+        if (!ext->pad_reports[i]) continue;
+        /* a Sony pad moves from one report to another that has everything */
+        if (ext->desc.is_hidraw && ext->desc.vid == 0x054c && i != ext->pad_report_id) continue;
+        if (!(report = copy_hid_report(ext->pad_reports[i]))) continue;
+        if (paused)
+        {
+            pad_filter_release(ext->pad_filter, i, report->buffer, report->length);
+            ext->pad_released[i] = TRUE;
+        }
+        else
+        {
+            pad_filter_hold(ext->pad_filter, i, report->buffer, report->length);
+            pad_filter_apply(ext->pad_filter, i, report->buffer, report->length);
+        }
+        queue_pad_report(ext, report);
+    }
+}
+
+/* Returns TRUE if the report was taken care of, and should not be delivered as it is.
+ * Called with ext->cs held. */
+static BOOL filter_pad_report(struct device_extension *ext, struct hid_report *report)
+{
+    BYTE id = get_report_id(ext, report->buffer);
+    struct hid_report *copy;
+    BOOL known, grace;
+    ULONGLONG now;
+
+    if (!pad_filter_has_controls(ext->pad_filter, id)) return FALSE;
+    known = pad_filter_learn(ext->pad_filter, id, report->buffer, report->length);
+
+    /* before keeping this report, so that the game first gets the state the pad was left in */
+    update_pad_state(ext);
+
+    if ((copy = ext->pad_reports[id]) && copy->length == report->length)
+        memcpy(copy->buffer, report->buffer, report->length);
+    else if ((copy = copy_hid_report(report)))
+    {
+        RtlFreeHeap(GetProcessHeap(), 0, ext->pad_reports[id]);
+        ext->pad_reports[id] = copy;
+    }
+    ext->pad_report_id = id;
+    if (ext->pad_state == PAD_STATE_PLAYING) return FALSE;
+
+    now = GetTickCount64();
+    switch (ext->pad_state)
+    {
+    case PAD_STATE_PLAYING:
+        break;
+    case PAD_STATE_PAUSED:
+        if (known && (!ext->pad_released[id] || (ext->pad_is_new && now - ext->pad_time >= PAD_NEW_INTERVAL)))
+        {
+            pad_filter_release(ext->pad_filter, id, report->buffer, report->length);
+            queue_pad_report(ext, report);
+            ext->pad_released[id] = TRUE;
+            ext->pad_time = now;
+        }
+        else RtlFreeHeap(GetProcessHeap(), 0, report);
+        return TRUE;
+    case PAD_STATE_RELEASING:
+        grace = now - ext->pad_time < PAD_RESUME_GRACE;
+        if (grace) pad_filter_hold(ext->pad_filter, id, report->buffer, report->length);
+        if (!pad_filter_apply(ext->pad_filter, id, report->buffer, report->length) && !grace)
+            ext->pad_state = PAD_STATE_PLAYING;
+        queue_pad_report(ext, report);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
 static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD report_len)
 {
     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
@@ -785,6 +946,12 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
     if (!last_report)
     {
         WARN("Ignoring report with unexpected id %#x\n", *report_buf);
+        RtlLeaveCriticalSection(&ext->cs);
+        return;
+    }
+
+    if (ext->pad_filter && filter_pad_report(ext, report))
+    {
         RtlLeaveCriticalSection(&ext->cs);
         return;
     }
@@ -1127,6 +1294,39 @@ static NTSTATUS bus_main_thread_start(struct bus_main_params *bus)
     return status;
 }
 
+static DWORD CALLBACK bar_main_thread(void *args)
+{
+    struct device_extension *ext;
+    BOOL paused = FALSE;
+
+    /* a pad that is held still sends nothing, so don't wait for a report to let go of it */
+    while (winebus_call(bar_wait, &paused) == STATUS_PENDING)
+    {
+        RtlEnterCriticalSection(&device_list_cs);
+        LIST_FOR_EACH_ENTRY(ext, &device_list, struct device_extension, entry)
+        {
+            RtlEnterCriticalSection(&ext->cs);
+            if (ext->pad_filter && ext->state == DEVICE_STATE_STARTED) update_pad_state(ext);
+            RtlLeaveCriticalSection(&ext->cs);
+        }
+        RtlLeaveCriticalSection(&device_list_cs);
+    }
+
+    return 0;
+}
+
+static void bar_thread_start(void)
+{
+    if (winebus_call(bar_init, NULL)) return;
+    if (!(bus_thread[bus_count] = CreateThread(NULL, 0, bar_main_thread, NULL, 0, NULL)))
+    {
+        ERR("failed to create the in-game bar thread.\n");
+        return;
+    }
+    bus_count++;
+    bar_enabled = TRUE;
+}
+
 static void sdl_bus_free_mappings(struct bus_options *options)
 {
     DWORD count = options->mappings_count;
@@ -1377,6 +1577,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         break;
     case IRP_MN_START_DEVICE:
         bus_options_init();
+        bar_thread_start();
 
         mouse_device_create();
         keyboard_device_create();
@@ -1394,6 +1595,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         winebus_call(sdl_stop, NULL);
         winebus_call(udev_stop, NULL);
         winebus_call(iohid_stop, NULL);
+        winebus_call(bar_stop, NULL);
 
         WaitForMultipleObjects(bus_count, bus_thread, TRUE, INFINITE);
         while (bus_count--) CloseHandle(bus_thread[bus_count]);
@@ -1465,6 +1667,12 @@ static NTSTATUS pdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
                     }
                 }
                 if (!status) ext->state = DEVICE_STATE_STARTED;
+                if (!status && bar_enabled && (ext->pad_filter = pad_filter_create(&ext->collection_desc, ext->desc.vid,
+                                                                                   ext->desc.pid, ext->desc.is_hidraw)))
+                {
+                    update_pad_state(ext);
+                    ext->pad_is_new = ext->pad_state == PAD_STATE_PAUSED;
+                }
             }
             RtlLeaveCriticalSection(&ext->cs);
             break;
@@ -1498,6 +1706,9 @@ static NTSTATUS pdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
                 if (!reports[i].InputLength) continue;
                 RtlFreeHeap(GetProcessHeap(), 0, ext->last_reports[reports[i].ReportID]);
             }
+            for (i = 0; i < ARRAY_SIZE(ext->pad_reports); ++i)
+                RtlFreeHeap(GetProcessHeap(), 0, ext->pad_reports[i]);
+            pad_filter_destroy(ext->pad_filter);
             HidP_FreeCollectionDescription(&ext->collection_desc);
             RtlFreeHeap(GetProcessHeap(), 0, ext->report_desc);
 
