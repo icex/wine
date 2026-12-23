@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""The in-game bar has the controller: check that a Windows program sees nothing of it.
+
+    run.py --wine <runtime>/files --exe padtest.exe --bus sdl|evdev|hidraw [--cost]
+
+Plugs a virtual pad (virtual_pad.py) into a private /dev, runs padtest.exe in a
+new prefix on a private X server, and plays the overlay's part by writing the
+"input" file of FERESTRE_BAR_DIR. Runs as root in a container that has
+/dev/uinput and /dev/uhid and its own /dev; Wine itself runs as user 1000.
+README.md has the command.
+
+A test fails if a control that should reach the program doesn't, as well as when
+one that shouldn't does, so a dead pad cannot pass.
+"""
+import argparse
+import ctypes
+import mmap
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import virtual_pad
+
+USER = 1000
+SETTLE = 0.35  # seconds for a change to come through
+
+
+class BarFile:
+    """What the launcher creates and the overlay writes."""
+
+    def __init__(self, directory):
+        self.path = os.path.join(directory, "input")
+        self.paused = 0
+        self.beating = True
+        self.create()
+        threading.Thread(target=self.beat, daemon=True).start()
+
+    def create(self):
+        with open(self.path, "wb") as f:
+            f.write(struct.pack("<4s3IQ40x", b"FBIN", 1, 0, 0, 0))
+        os.chown(self.path, USER, USER)
+        with open(self.path, "r+b") as f:
+            self.map = mmap.mmap(f.fileno(), 64)
+
+    def beat(self):
+        while True:
+            if self.beating:
+                self.map[16:24] = struct.pack("<Q", time.clock_gettime_ns(time.CLOCK_MONOTONIC))
+            time.sleep(0.2)
+
+    def pause(self, paused=1):
+        self.map[16:24] = struct.pack("<Q", time.clock_gettime_ns(time.CLOCK_MONOTONIC))
+        self.map[8:12] = struct.pack("<I", paused)
+
+
+class Program:
+    """padtest.exe, and the last state each api printed."""
+
+    def __init__(self, session, env):
+        self.lines = []
+        self.state = {}
+        self.process = session.popen([session.wine, session.exe], env, stdout=subprocess.PIPE)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.process.stdout:
+            api, _, state = line.decode(errors="replace").strip().partition(" ")
+            self.lines.append((time.monotonic(), api, state))
+            self.state[api] = state
+
+    def since(self, start, apis=None):
+        return [line for line in self.lines if line[0] >= start and (apis is None or line[1] in apis)]
+
+
+class Session:
+    def __init__(self, args):
+        self.args = args
+        self.wine = os.path.join(args.wine, "bin/wine")
+        self.server = os.path.join(args.wine, "bin/wineserver")
+        self.home = tempfile.mkdtemp(prefix="bar-input-")
+        os.chown(self.home, USER, USER)
+        self.exe = os.path.join(self.home, "padtest.exe")
+        shutil.copy(args.exe, self.exe)
+        self.bar_dir = os.path.join(self.home, "bar")
+        os.mkdir(self.bar_dir, 0o700)
+        os.chown(self.bar_dir, USER, USER)
+        self.log = open(os.path.join(self.home, "wine.log"), "wb")
+        self.env = dict(HOME=self.home, WINEPREFIX=self.home + "/prefix", PATH=os.environ["PATH"], DISPLAY=":77",
+                        WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=", LANG="C.UTF-8",
+                        XDG_RUNTIME_DIR=self.home, LD_LIBRARY_PATH=args.wine + "/lib/x86_64-linux-gnu",
+                        SDL_JOYSTICK_DISABLE_UDEV="1", WINE_GAMEINPUT="1",
+                        PROTON_ENABLE_HIDRAW="0x1209/0x0F01")
+        self.x = subprocess.Popen(["Xvfb", ":77", "-screen", "0", "640x480x24", "-nolisten", "tcp"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+
+    def popen(self, command, env, **kwargs):
+        return subprocess.Popen(command, env={**self.env, **env}, user=USER, group=USER, extra_groups=[],
+                                stderr=self.log, cwd=self.home, **kwargs)
+
+    def stop_wine(self):
+        self.popen([self.server, "-k"], {}).wait()
+        self.popen([self.server, "-w"], {}).wait()
+
+
+failures = []
+
+
+def check(what, good, detail=""):
+    print(f"{'ok  ' if good else 'FAIL'} {what}" + (f"  [{detail}]" if detail and not good else ""), flush=True)
+    if not good:
+        failures.append(what)
+
+
+def same(state, rest):
+    """Before the first report of a new pad, DirectInput and XInput have their own centre, one unit away."""
+    if state == rest or "=" not in state:
+        return state == rest
+    pairs = [(a.split("="), b.split("=")) for a, b in zip(state.split(), rest.split())]
+    return all(a[1] == b[1] if a[0] in ("buttons", "pov") else abs(float(a[1]) - float(b[1])) <= 1 and "." not in a[1]
+               or a[1].lstrip("-") == b[1].lstrip("-") for a, b in pairs)
+
+
+class Bus:
+    """One bus, with the checks every step uses."""
+
+    def __init__(self, name, session, env):
+        self.name = name
+        self.plug = virtual_pad.BUSES[name]
+        self.pad = self.plug()
+        self.program = Program(session, env)
+        # a plain HID pad has no XInput slot, and GameInput finds pads through XInput
+        self.apis = ["dinput", "hid", "raw"] + (["hidget"] if name == "hidraw" else ["xinput", "gameinput"])
+        self.rest = {}
+
+    def wait_ready(self):
+        """Press and release until every api has reported, then take that as the pad at rest."""
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            self.pad.set(a=1, lt=1, lx=1)
+            time.sleep(0.2)
+            self.pad.set(a=0, lt=0, lx=0)
+            time.sleep(0.2)
+            if all(self.program.state.get(api, "none") != "none" for api in self.apis):
+                break
+        else:
+            sys.exit(f"FAIL {self.name}: the pad never got through, see {self.program.state}")
+        # the last one may have opened the pad after the release
+        self.pad.set(a=1)
+        time.sleep(SETTLE)
+        self.pad.set(a=0)
+        time.sleep(SETTLE)
+        self.rest = {api: self.program.state.get(api) for api in self.apis}
+
+    def moved(self):
+        return {api for api in self.apis if self.program.state.get(api) not in ("none", None)
+                and not same(self.program.state[api], self.rest[api])}
+
+    def arrives(self, what, **state):
+        """A control reaches every api, and goes back to rest."""
+        self.pad.set(**state)
+        time.sleep(SETTLE)
+        missing = set(self.apis) - self.moved()
+        self.pad.set(**{name: 0 for name in state})
+        time.sleep(SETTLE)
+        stuck = self.moved()
+        check(f"{self.name}: {what}", not missing and not stuck,
+              f"missing in {sorted(missing)}, stuck in {sorted(stuck)}: {self.program.state}")
+
+    def mash(self, seconds):
+        end = time.monotonic() + seconds
+        i = 0
+        while time.monotonic() < end:
+            on = i % 2
+            self.pad.set(a=on, b=1 - on, x=on, start=1 - on, tl=on, guide=on, lt=on, rt=1 - on, lx=on * 2 - 1,
+                         ly=1 - on * 2, rx=on, ry=-on, hat_x=on, hat_y=on - 1)
+            i += 1
+            time.sleep(0.01)
+        self.pad.set(a=0, b=0, x=0, start=0, tl=0, guide=0, lt=0, rt=0, lx=0, ly=0, rx=0, ry=0, hat_x=0, hat_y=0)
+        return i
+
+    def silent(self, what, start):
+        """Nothing at all was reported since then, in any api."""
+        lines = [line for line in self.program.since(start, self.apis) if line[2] != "none"]
+        check(f"{self.name}: {what}", not lines, f"{len(lines)} lines, first {lines[:3]}")
+
+
+def scenario(bus, bar):
+    pad, program = bus.pad, bus.program
+    everything = dict(a=1, lt=1, rt=1, lx=1, ry=-1, hat_y=-1)
+
+    bus.arrives("button arrives", a=1)
+    bus.arrives("trigger arrives", lt=1)
+    bus.arrives("stick arrives", lx=-1)
+    bus.arrives("d-pad arrives", hat_x=1)
+
+    # pause with everything held
+    pad.set(**everything)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: held before the pause", bus.moved() == set(bus.apis), str(program.state))
+    start = time.monotonic()
+    bar.pause()
+    time.sleep(SETTLE)
+    check(f"{bus.name}: pausing releases held buttons, triggers, sticks and d-pad", not bus.moved(),
+          f"{ {api: (program.state[api], bus.rest[api]) for api in bus.moved()} }")
+    reports = [line for line in program.since(start, ["hid"])]
+    check(f"{bus.name}: exactly one neutral report", len(reports) == 1, str(reports))
+    if reports:
+        print(f"     neutral report after {(reports[0][0] - start) * 1000:.1f} ms")
+
+    start = time.monotonic()
+    count = bus.mash(2)
+    time.sleep(SETTLE)
+    bus.silent(f"nothing arrives while paused ({count} pad changes)", start)
+
+    # resume with a button, a trigger and the d-pad held
+    pad.set(b=1, lt=1, hat_x=1)
+    time.sleep(SETTLE)
+    start = time.monotonic()
+    bar.pause(0)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: held on resume stays hidden", not bus.moved(), str(program.state))
+    pad.set(x=1)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: another button works meanwhile", bus.moved() == set(bus.apis), str(program.state))
+    pad.set(x=0)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: and what is held is still hidden", not bus.moved(), str(program.state))
+    pad.set(b=0, lt=0, hat_x=0)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: letting go shows nothing", not bus.moved(), str(program.state))
+    bus.arrives("the same button works again", b=1)
+    bus.arrives("the same trigger works again", lt=1)
+    bus.arrives("the same d-pad direction works again", hat_x=1)
+
+    # the press that closes the bar gets here just after it closed
+    bar.pause()
+    time.sleep(SETTLE)
+    start = time.monotonic()
+    bar.pause(0)
+    time.sleep(0.03)
+    pad.set(b=1)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: the press that closed the bar is hidden", not bus.moved(), str(program.state))
+    pad.set(b=0)
+    time.sleep(SETTLE)
+    bus.arrives("and works the next time", b=1)
+
+    # the overlay dies
+    bar.pause()
+    bar.beating = False
+    start = time.monotonic()
+    time.sleep(SETTLE)
+    pad.set(y=1)
+    time.sleep(0.8 - (time.monotonic() - start))
+    check(f"{bus.name}: heartbeat 0.8 s old, still paused", not bus.moved(), str(program.state))
+    pad.set(y=0)
+    time.sleep(1.4 - (time.monotonic() - start))
+    bus.arrives("heartbeat over 1 s old, the pad is back", y=1)
+    bar.beating = True
+    time.sleep(0.5)
+    start = time.monotonic()
+    bus.mash(0.3)
+    time.sleep(SETTLE)
+    bus.silent("heartbeat back, paused again", start)
+
+    # the launcher removes the file, and an overlay still has it mapped
+    os.unlink(bar.path)
+    time.sleep(SETTLE)
+    bus.arrives("file gone, the pad is back", y=1)
+    bar.create()
+    bar.pause()
+    time.sleep(SETTLE)
+    start = time.monotonic()
+    bus.mash(0.3)
+    time.sleep(SETTLE)
+    bus.silent("new file, paused again", start)
+
+    for what, offset, value in (("magic", 0, b"XXXX"), ("version", 4, b"\2\0\0\0"), ("paused value", 8, b"\7\0\0\0")):
+        good = bar.map[offset:offset + 4]
+        bar.map[offset:offset + 4] = value
+        time.sleep(SETTLE)
+        bus.arrives(f"wrong {what}, not paused", y=1)
+        bar.map[offset:offset + 4] = good
+        time.sleep(SETTLE)
+    os.truncate(bar.path, 10)
+    time.sleep(SETTLE)
+    bus.arrives("file cut short, not paused", y=1)
+    os.unlink(bar.path)
+    bar.create()
+    bar.pause()
+    time.sleep(SETTLE)
+
+    # unplugged and plugged again while paused
+    start = time.monotonic()
+    pad.unplug()
+    time.sleep(3)
+    gone = {api for api in ("dinput", "hid") if program.state[api] == "none"}
+    check(f"{bus.name}: unplugged", gone == {"dinput", "hid"}, str(program.state))
+    start = time.monotonic()
+    bus.pad = pad = bus.plug()
+    for _ in range(80):
+        bus.mash(0.1)
+        if program.state["dinput"] != "none":
+            break
+    check(f"{bus.name}: plugged again while paused, and found", program.state["dinput"] != "none")
+    bus.mash(3)
+    time.sleep(SETTLE)
+    for api in ("hid", "raw"):
+        reports = [line[2] for line in program.since(start, [api]) if line[2] != "none"]
+        check(f"{bus.name}: only told to be at rest after plugging again, {api}",
+              set(reports) == {bus.rest[api]}, str(reports[:5]))
+        print(f"     {len(reports)} reports")
+    check(f"{bus.name}: at rest after plugging again", not bus.moved(), str(program.state))
+    pad.set(b=1)
+    time.sleep(SETTLE)
+    bar.pause(0)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: button held on resume after plugging again is hidden", not bus.moved(), str(program.state))
+    pad.set(b=0)
+    time.sleep(SETTLE)
+    bus.arrives("button arrives after plugging again and resuming", b=1)
+
+
+def keyboard(program, bar):
+    """Keys typed on the private X server still arrive while paused."""
+    x = ctypes.CDLL("libX11.so.6")
+    xtst = ctypes.CDLL("libXtst.so.6")
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    display = ctypes.c_void_p(x.XOpenDisplay(b":77"))
+    bar.pause()
+    time.sleep(SETTLE)
+    code = x.XKeysymToKeycode(display, ctypes.c_ulong(ord("k")))
+    for down in (1, 0):
+        xtst.XTestFakeKeyEvent(display, code, down, ctypes.c_ulong(0))
+        x.XFlush(display)
+        time.sleep(SETTLE)
+    keys = [line[2] for line in program.lines if line[1] == "key"]
+    check("keyboard arrives while paused", keys[-2:] == ["down 4b", "up 4b"], str(keys))
+    bar.pause(0)
+    time.sleep(SETTLE)
+
+
+def winedevice_pids():
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if b"winedevice.exe" in open(f"/proc/{pid}/cmdline", "rb").read():
+                found.append(pid)
+        except OSError:
+            pass
+    if not found:
+        sys.exit("FAIL no winedevice.exe")
+    return found
+
+
+def cost(bus, label):
+    """Processor time of the driver processes, for 10 s of a pad at 1000 Hz."""
+    def used():
+        return sum(int(open(f"/proc/{pid}/task/{task}/schedstat").read().split()[0])
+                   for pid in winedevice_pids() for task in os.listdir(f"/proc/{pid}/task")) / 1e6
+
+    for step in ("idle", "1000 Hz"):
+        before, start, sent = used(), time.monotonic(), 0
+        while time.monotonic() - start < 10:
+            if step != "idle":
+                bus.pad.set(lx=(sent % 200) / 200)
+                sent += 1
+            time.sleep(max(0, start + (sent if step != "idle" else 10000) / 1000 - time.monotonic()))
+        print(f"cost {bus.name} {label} {step}: {used() - before:.0f} ms of processor time in 10 s, {sent} changes", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wine", required=True)
+    parser.add_argument("--exe", required=True)
+    parser.add_argument("--bus", required=True, choices=virtual_pad.BUSES)
+    parser.add_argument("--cost", action="store_true", help="only measure processor time")
+    parser.add_argument("--trace", action="store_true", help="keep a +hid trace in the printed directory")
+    args = parser.parse_args()
+
+    session = Session(args)
+    print("files in", session.home)
+    if not os.path.exists("/etc/machine-id"):  # Wine names the computer after it
+        with open("/etc/machine-id", "w") as f:
+            f.write("0" * 31 + "1\n")
+    session.popen([session.wine, "wineboot", "-i"], {}).wait()
+    session.stop_wine()
+    bar = BarFile(session.bar_dir)
+    enabled = {"FERESTRE_BAR_DIR": session.bar_dir}
+    if args.trace:
+        enabled["WINEDEBUG"] = "trace+hid"
+
+    # Without the variable nothing is held, whatever the file says.
+    bus = Bus(args.bus, session, {})
+    bus.wait_ready()
+    bar.pause()
+    time.sleep(SETTLE)
+    if args.cost:
+        cost(bus, "bar disabled")
+        bar.pause(0)
+    else:
+        bus.arrives("bar disabled, paused file ignored", a=1)
+        # The driver belongs to the prefix, not to the program.
+        late = Bus.__new__(Bus)
+        late.__dict__.update(bus.__dict__)
+        late.program = Program(session, enabled)
+        late.wait_ready()
+        late.arrives("KNOWN LIMIT: variable only on a later program of a running prefix, not held", a=1)
+        bar.pause(0)
+    bus.pad.unplug()
+    session.stop_wine()
+
+    bus = Bus(args.bus, session, enabled)
+    bus.wait_ready()
+    if args.cost:
+        cost(bus, "bar enabled")
+    else:
+        print("at rest:", *(f"\n     {api}: {state}" for api, state in bus.rest.items()))
+        scenario(bus, bar)
+        keyboard(bus.program, bar)
+    bus.pad.unplug()
+    session.stop_wine()
+    session.x.terminate()
+
+    if args.trace:
+        log = open(session.log.name, errors="replace").read()
+        for line in sorted(set(re.findall(r"(?:controller id \d+|joystick id \d+|node \S+), .*desc \{vid.*\}|holding gamepad.*|creating .*device .*", log))):
+            print("trace:", line)
+    print(f"{len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
