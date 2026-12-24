@@ -1825,6 +1825,24 @@ static BOOL map_raw_event_coords( XIRawEvent *event, INPUT *input, BOOL send_raw
 }
 
 /***********************************************************************
+ *           bar_takes_press
+ *
+ * Raw events come whatever is grabbed, and so also while Ferestre's bar is open. What went down before
+ * that still goes up, or the game would take it for held.
+ */
+static BOOL bar_takes_press( UINT *taken, UINT id, BOOL down, BOOL up )
+{
+    const UINT bit = 1u << (id % 32);
+    BOOL ret;
+
+    if (down && x11drv_bar_is_open()) *taken |= bit;
+    else if (down) *taken &= ~bit;
+    ret = !!(*taken & bit);
+    if (up) *taken &= ~bit;
+    return ret;
+}
+
+/***********************************************************************
  *           X11DRV_RawMotion
  */
 static BOOL X11DRV_RawMotion( XGenericEventCookie *xev )
@@ -1839,6 +1857,7 @@ static BOOL X11DRV_RawMotion( XGenericEventCookie *xev )
         TRACE( "old serial %lu, ignoring\n", xev->serial );
         return FALSE;
     }
+    if (x11drv_bar_is_open()) return FALSE;
 
     input.type = INPUT_MOUSE;
     input.mi.mouseData   = 0;
@@ -1860,6 +1879,7 @@ static BOOL X11DRV_RawMotion( XGenericEventCookie *xev )
 static BOOL X11DRV_RawButtonEvent( XGenericEventCookie *cookie )
 {
     struct x11drv_thread_data *thread_data = x11drv_thread_data();
+    static UINT taken; /* only the desktop's thread gets here */
     const UINT *button_data, *button_flags;
     XIRawEvent *event = cookie->data;
     int button = event->detail - 1;
@@ -1875,6 +1895,8 @@ static BOOL X11DRV_RawButtonEvent( XGenericEventCookie *cookie )
 
     if (button < 0 || button >= NB_BUTTONS) return FALSE;
     if (event->deviceid != thread_data->xinput2_pointer) return FALSE;
+    if (bar_takes_press( &taken, button, event->evtype == XI_RawButtonPress, event->evtype == XI_RawButtonRelease ))
+        return FALSE;
 
     TRACE( "raw button %u (raw: %u) %s\n", button, event->detail, event->evtype == XI_RawButtonRelease ? "up" : "down" );
 
@@ -1907,10 +1929,13 @@ static BOOL X11DRV_RawTouchEvent( HWND hwnd, XGenericEventCookie *xev )
     struct x11drv_thread_data *thread_data = x11drv_thread_data();
     INPUT input = {.type = INPUT_HARDWARE};
     XIRawEvent *event = xev->data;
+    static UINT taken; /* only the desktop's thread gets here */
     int flags = 0;
     POINT pos;
 
     if (!thread_data->xinput2_rawinput) return FALSE;
+    if (bar_takes_press( &taken, event->detail, event->evtype == XI_RawTouchBegin, event->evtype == XI_RawTouchEnd ))
+        return FALSE;
 
     if (!map_raw_event_coords( event, &input, FALSE )) return FALSE;
     if (!(input.mi.dwFlags & MOUSEEVENTF_ABSOLUTE)) return FALSE;

@@ -327,6 +327,8 @@ static void wait_grab_pointer( Display *display )
 
     /* unnecessary on gamescope, windows cannot be moved with the mouse */
     if (X11DRV_HasWindowManager( "steamcompmgr" )) return;
+    /* Ferestre's bar has the pointer until it closes, which is not a window that is being moved */
+    if (x11drv_bar_is_open()) return;
 
     /* release cursor grab held by any Wine process */
     NtUserGetClipCursor( &rect );
@@ -336,6 +338,7 @@ static void wait_grab_pointer( Display *display )
                          None, None, CurrentTime ) != GrabSuccess)
     {
         LARGE_INTEGER timeout = {.QuadPart = -10 * (ULONGLONG)10000};
+        if (x11drv_bar_is_open()) break;
         NtDelayExecution( FALSE, &timeout );
     }
 

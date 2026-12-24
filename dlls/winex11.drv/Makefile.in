@@ -4,6 +4,7 @@ UNIX_CFLAGS  = $(X_CFLAGS)
 UNIX_LIBS    = -lwin32u $(X_LIBS) $(PTHREAD_LIBS) -lm
 
 SOURCES = \
+	bar.c \
 	bitblt.c \
 	brush.c \
 	clipboard.c \
