@@ -959,6 +959,10 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
         return;
     }
 
+    /* A device can send more than its descriptor says, and hidclass.sys has no room for it. The length of
+     * last_report counts an id even if there is none. */
+    report->length = min(report->length, last_report->length - !ext->collection_desc.ReportIDs[0].ReportID);
+
     if (ext->pad_filter && filter_pad_report(ext, report))
     {
         RtlLeaveCriticalSection(&ext->cs);
@@ -967,7 +971,6 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
 
     list_add_tail(&ext->reports, &report->entry);
 
-    /* a device can send more than its descriptor says */
     memcpy(last_report->buffer, report_buf, min(report_len, last_report->length));
 
     if ((irp = pop_pending_read(ext)))
