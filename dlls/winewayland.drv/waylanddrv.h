@@ -238,6 +238,8 @@ struct wayland_window_config
     double scale;
     BOOL visible;
     BOOL managed;
+    BOOL see_through;   /* its contents have alpha, what is behind it is visible */
+    BOOL click_through; /* it doesn't take the pointer */
 };
 
 struct wayland_client_surface
@@ -295,14 +297,16 @@ struct wayland_surface
     HCURSOR hcursor;
     BOOL fullscreen_unset; /* the last request to the compositor was to leave fullscreen */
 
-    /* Black behind a full-screen window that is smaller than the screen. Only valid for a
-     * toplevel. The offset is the window's, from the edge of the screen (surface-local). */
+    /* Black behind a full-screen window that is smaller than the screen, or nothing visible if
+     * the window is see-through. Only valid for a toplevel. The offset is the window's, from the
+     * edge of the screen (surface-local). */
     struct
     {
         struct wl_surface *wl_surface;
         struct wl_subsurface *wl_subsurface;
         struct wp_viewport *wp_viewport;
         int x, y, width, height;
+        BOOL see_through, click_through;
     } bars;
 };
 

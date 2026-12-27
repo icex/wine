@@ -148,15 +148,24 @@ void wayland_win_data_release(struct wayland_win_data *data)
     pthread_mutex_unlock(&win_data_mutex);
 }
 
+/* whether something behind the window can be seen through it */
+static BOOL wayland_win_data_is_see_through(struct wayland_win_data *data)
+{
+    if (data->client_surface) return FALSE;
+    if (data->window_contents) return data->window_contents->format == WL_SHM_FORMAT_ARGB8888;
+    return !!(NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE) & WS_EX_LAYERED);
+}
+
 static void wayland_win_data_get_config(struct wayland_win_data *data,
                                         struct wayland_window_config *conf)
 {
     enum wayland_surface_config_state window_state = 0;
-    DWORD style;
+    DWORD style, exstyle;
 
     conf->rect = data->rects.window;
     conf->client_rect = data->rects.client;
     style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
+    exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
 
     TRACE("window=%s style=%#x\n", wine_dbgstr_rect(&conf->rect), style);
 
@@ -176,6 +185,8 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
     conf->state = window_state;
     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
     conf->managed = data->managed;
+    conf->see_through = wayland_win_data_is_see_through(data);
+    conf->click_through = (exstyle & WS_EX_TRANSPARENT) && (exstyle & WS_EX_LAYERED);
 }
 
 static void reapply_cursor_clipping(void)
@@ -826,6 +837,8 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
 
     if ((wayland_surface = data->wayland_surface))
     {
+        wayland_surface->window.see_through = !data->client_surface &&
+                                              shm_buffer->format == WL_SHM_FORMAT_ARGB8888;
         if (wayland_surface_reconfigure(wayland_surface))
         {
             wayland_surface_attach_shm(wayland_surface, shm_buffer, damage_region);

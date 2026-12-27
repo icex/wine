@@ -429,17 +429,25 @@ static void wayland_surface_destroy_bars(struct wayland_surface *surface)
 /**********************************************************************
  *          wayland_surface_create_bars
  *
- * Creates the black surface behind a full-screen window.
+ * Creates the black surface behind a full-screen window. That of a see-through window has nothing
+ * in it, such a window still has to be in the same place as a game behind it.
  */
 static BOOL wayland_surface_create_bars(struct wayland_surface *surface)
 {
     struct wayland_shm_buffer *shm_buffer;
+    struct wl_region *input_region;
 
-    if (surface->bars.wl_surface) return TRUE;
+    if (surface->bars.wl_surface && surface->bars.see_through == surface->window.see_through &&
+        surface->bars.click_through == surface->window.click_through)
+        return TRUE;
+
+    wayland_surface_destroy_bars(surface);
 
     TRACE("surface=%p hwnd=%p\n", surface, surface->hwnd);
 
-    if (!(shm_buffer = wayland_shm_buffer_create(1, 1, WL_SHM_FORMAT_XRGB8888))) return FALSE;
+    if (!(shm_buffer = wayland_shm_buffer_create(1, 1, surface->window.see_through ?
+                                                 WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888)))
+        return FALSE;
     wl_buffer_add_listener(shm_buffer->wl_buffer, &dummy_buffer_listener, shm_buffer);
     memset(shm_buffer->map_data, 0, shm_buffer->map_size);
 
@@ -456,8 +464,17 @@ static BOOL wayland_surface_create_bars(struct wayland_surface *surface)
         return FALSE;
     }
 
+    surface->bars.see_through = surface->window.see_through;
+    surface->bars.click_through = surface->window.click_through;
+
     /* The pointer over the bars belongs to the window, not to the desktop behind it. */
     wl_surface_set_user_data(surface->bars.wl_surface, surface->hwnd);
+    if (surface->bars.click_through)
+    {
+        input_region = wl_compositor_create_region(process_wayland.wl_compositor);
+        wl_surface_set_input_region(surface->bars.wl_surface, input_region);
+        wl_region_destroy(input_region);
+    }
     wl_subsurface_place_below(surface->bars.wl_subsurface, surface->wl_surface);
     wl_surface_attach(surface->bars.wl_surface, shm_buffer->wl_buffer, 0, 0);
     wl_surface_damage_buffer(surface->bars.wl_surface, 0, 0, 1, 1);
@@ -658,6 +675,12 @@ static void wayland_surface_get_rect_in_monitor(struct wayland_surface *surface,
     OffsetRect(rect, -surface->window.rect.left, -surface->window.rect.top);
 }
 
+static BOOL is_stretch_requested(void)
+{
+    const char *env = getenv("FERESTRE_STRETCH");
+    return env && !strcmp(env, "1");
+}
+
 /**********************************************************************
  *          wayland_surface_reconfigure_bars
  *
@@ -673,7 +696,7 @@ static BOOL wayland_surface_reconfigure_bars(struct wayland_surface *surface,
     if (!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
         !(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
         width <= 0 || height <= 0 || width > full_width || height > full_height ||
-        (width >= full_width - 1 && height >= full_height - 1) ||
+        (width >= full_width - 1 && height >= full_height - 1) || is_stretch_requested() ||
         !wayland_surface_create_bars(surface))
     {
         wayland_surface_destroy_bars(surface);
