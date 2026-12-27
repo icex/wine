@@ -48,6 +48,7 @@ enum axis_pair
     AXIS_KNOWN,
     AXIS_Z_RZ,
     AXIS_RX_RY,
+    AXIS_X_Y, /* only of a plain joystick, where they can be pedals */
 };
 
 struct control
@@ -209,6 +210,7 @@ static BOOL add_value( struct pad_filter *filter, const struct hid_value_caps *c
         control->usage = usage;
         if (usage == HID_USAGE_GENERIC_Z || usage == HID_USAGE_GENERIC_RZ) control->pair = AXIS_Z_RZ;
         if (usage == HID_USAGE_GENERIC_RX || usage == HID_USAGE_GENERIC_RY) control->pair = AXIS_RX_RY;
+        if (type == PAD_JOYSTICK && (usage == HID_USAGE_GENERIC_X || usage == HID_USAGE_GENERIC_Y)) control->pair = AXIS_X_Y;
         if (type == PAD_WHEEL)
         {
             /* X is the wheel, the others are pedals. Either end can be their rest position. */
@@ -329,7 +331,7 @@ static void sony_update_checksum( const struct pad_filter *filter, BYTE id, BYTE
     for (i = 0; i < 4; i++) report[length - 4 + i] = crc >> (i * 8);
 }
 
-/* one pair is the triggers, the other is the second stick. With AXIS_KNOWN there are no triggers. */
+/* one pair is the triggers, the others are the sticks. With AXIS_KNOWN there are no triggers. */
 static void set_trigger_pair( struct pad_filter *filter, enum axis_pair pair )
 {
     struct control *control, *end = filter->controls + filter->count;
@@ -347,6 +349,18 @@ static BOOL is_near( const struct control *control, const BYTE *report, LONG pos
 {
     LONG64 distance = (LONG64)control_get( control, report ) - position, range = (LONG64)control->max - control->min;
     return distance <= range / 8 && distance >= -range / 8;
+}
+
+/* whether X or Y of a plain joystick is centred. One of them is when a d-pad is pressed or a stick is pushed one way,
+ * and then both are let go. Pedals that nobody touches are both at an end. */
+static BOOL is_x_or_y_centred( const struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length )
+{
+    const struct control *control, *end = filter->controls + filter->count;
+
+    for (control = filter->controls; control != end; control++)
+        if (control->pair == AXIS_X_Y && control_fits( control, id, length ) &&
+            is_near( control, report, control_centre( control ) )) return TRUE;
+    return FALSE;
 }
 
 /* whether a pair can still turn out to be the triggers: both axes are there, and none was first seen centred */
@@ -508,7 +522,9 @@ BOOL pad_filter_learn( struct pad_filter *filter, BYTE id, const BYTE *report, U
         if (!control_fits( control, id, length )) unseen = TRUE;
         else
         {
-            if (is_near( control, report, control_centre( control ) )) control->type = CONTROL_FREE;
+            if (is_near( control, report, control_centre( control ) ) ||
+                (control->pair == AXIS_X_Y && is_x_or_y_centred( filter, id, report, length )))
+                control->type = CONTROL_FREE;
             control->unseen = FALSE;
         }
     }
