@@ -275,7 +275,7 @@ extern BOOL is_service_process(void);
 
 /* picture.c */
 extern BOOL keep_picture_shape( HWND hwnd, UINT width, UINT height );
-extern POINT map_point_raw_to_picture( POINT pt );
+extern POINT map_point_raw_to_picture( POINT pt, DWORD time );
 extern POINT map_point_picture_to_raw( POINT pt );
 extern RECT map_clip_picture_to_raw( RECT clip );
 extern RECT map_clip_raw_to_picture( RECT clip );

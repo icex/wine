@@ -63,6 +63,9 @@ static struct
     POINT warp_game; /* there, for the game */
     POINT warp_raw;  /* there on the screen, */
     DWORD warp_time; /* and then */
+    POINT last;      /* where it was on the screen when the game last saw it move from there */
+    SIZE offset;     /* how far off its place in the picture it was for the game then */
+    SIZE moved;      /* how far it has gone from there since */
 } picture;
 
 static BOOL fill_screen(void)
@@ -155,15 +158,43 @@ BOOL keep_picture_shape( HWND hwnd, UINT width, UINT height )
         picture.area = area;
         picture.rect = rect;
         picture.warped = FALSE;
+        memset( &picture.offset, 0, sizeof(picture.offset) );
     }
     pthread_mutex_unlock( &picture_lock );
     return keep;
 }
 
-/* get the picture that the pointer is over, if any */
-static BOOL get_picture( RECT *area, RECT *rect )
+static BOOL contains_rect( const RECT *outer, const RECT *inner )
 {
-    HWND hwnd, root, foreground;
+    return outer->left <= inner->left && outer->right >= inner->right &&
+           outer->top <= inner->top && outer->bottom >= inner->bottom;
+}
+
+/* whether another window of the process, such as a message box over the picture, has the pointer there */
+static BOOL is_over_other_window( HWND root, const RECT *rect )
+{
+    HWND hwnd = NtUserGetForegroundWindow(), capture;
+    UINT context, ex_style;
+    RECT window;
+
+    if (hwnd == root || !is_current_process_window( hwnd )) return FALSE;
+    if ((capture = get_capture())) return NtUserGetAncestor( capture, GA_ROOT ) != root;
+
+    ex_style = get_window_long( hwnd, GWL_EXSTYLE );
+    if ((ex_style & WS_EX_LAYERED) && (ex_style & WS_EX_TRANSPARENT)) return FALSE;
+    if (!is_window_visible( hwnd ) || is_iconic( hwnd )) return FALSE;
+
+    context = set_thread_dpi_awareness_context( NTUSER_DPI_PER_MONITOR_AWARE );
+    get_window_rect( hwnd, &window, get_thread_dpi() );
+    window = map_rect_virt_to_raw( window, get_thread_dpi() );
+    set_thread_dpi_awareness_context( context );
+    return contains_rect( &window, rect );
+}
+
+/* get the picture that a part of the screen belongs to, if any */
+static BOOL get_picture( const RECT *part, RECT *area, RECT *rect )
+{
+    HWND hwnd, root;
 
     if (!ReadPointerNoFence( (void *const *)&picture.hwnd )) return FALSE;
 
@@ -175,9 +206,13 @@ static BOOL get_picture( RECT *area, RECT *rect )
     pthread_mutex_unlock( &picture_lock );
 
     if (!hwnd || !is_window_visible( hwnd ) || is_iconic( root )) return FALSE;
-    /* a message box of the game, over its picture */
-    foreground = NtUserGetForegroundWindow();
-    return foreground == root || !is_current_process_window( foreground );
+    return !is_over_other_window( root, part );
+}
+
+static BOOL get_picture_at( POINT pt, RECT *area, RECT *rect )
+{
+    RECT part = {pt.x, pt.y, pt.x + 1, pt.y + 1};
+    return get_picture( &part, area, rect ) && PtInRect( area, pt );
 }
 
 static int map_coord( int pos, int from, int from_end, int to, int to_end )
@@ -187,34 +222,57 @@ static int map_coord( int pos, int from, int from_end, int to, int to_end )
     return to + lround( (double)(pos - from) * (to_end - to - 1) / (from_end - from - 1) );
 }
 
-/* map a point on the screen to where the game has to see it */
-POINT map_point_raw_to_picture( POINT pt )
+/* what is left of an offset, less with each movement */
+static LONG fade_offset( LONG offset, int distance, LONG *moved )
+{
+    *moved = max( *moved, abs( distance ));
+    if (offset < 0) return min( offset + *moved / 4, 0 );
+    return max( offset - *moved / 4, 0 );
+}
+
+/* map a point on the screen, where the pointer was at that time, to where the game has to see it */
+POINT map_point_raw_to_picture( POINT pt, DWORD time )
 {
     RECT area, rect;
-    BOOL warped;
-    POINT warp;
+    POINT ret;
 
-    if (!get_picture( &area, &rect ) || !PtInRect( &area, pt )) return pt;
+    if (!get_picture_at( pt, &area, &rect )) return pt;
+
+    ret.x = map_coord( pt.x, rect.left, rect.right, area.left, area.right );
+    ret.y = map_coord( pt.y, rect.top, rect.bottom, area.top, area.bottom );
 
     /* A game with a mouse look can put the pointer back for each frame, and turn its view by
      * how far it went from there. Don't make that more in one direction than in the other.
      * A window has more places than the picture, so also give back exactly what was asked for,
      * or the view drifts. */
     pthread_mutex_lock( &picture_lock );
-    if ((warped = picture.warped))
+    if (picture.warped && NtGetTickCount() - picture.warp_time >= WARP_TIME)
     {
-        warp.x = pt.x - picture.warp_raw.x;
-        warp.y = pt.y - picture.warp_raw.y;
-        warped = (!warp.x && !warp.y) || NtGetTickCount() - picture.warp_time < WARP_TIME;
-        warp.x = max( area.left, min( area.right - 1, picture.warp_game.x + warp.x ));
-        warp.y = max( area.top, min( area.bottom - 1, picture.warp_game.y + warp.y ));
+        /* Don't let the pointer jump now. It gets to its place in the picture as it moves on. */
+        picture.warped = FALSE;
+        picture.offset.cx = picture.warp_game.x + picture.last.x - picture.warp_raw.x -
+                            map_coord( picture.last.x, rect.left, rect.right, area.left, area.right );
+        picture.offset.cy = picture.warp_game.y + picture.last.y - picture.warp_raw.y -
+                            map_coord( picture.last.y, rect.top, rect.bottom, area.top, area.bottom );
+        picture.moved.cx = picture.moved.cy = 0;
+    }
+    if (picture.warped)
+    {
+        ret.x = picture.warp_game.x + pt.x - picture.warp_raw.x;
+        ret.y = picture.warp_game.y + pt.y - picture.warp_raw.y;
+        /* a message can be from before that */
+        if ((int)(time - picture.warp_time) >= 0) picture.last = pt;
+    }
+    else
+    {
+        ret.x += fade_offset( picture.offset.cx, pt.x - picture.last.x, &picture.moved.cx );
+        ret.y += fade_offset( picture.offset.cy, pt.y - picture.last.y, &picture.moved.cy );
     }
     pthread_mutex_unlock( &picture_lock );
-    if (warped) return warp;
 
-    pt.x = map_coord( pt.x, rect.left, rect.right, area.left, area.right );
-    pt.y = map_coord( pt.y, rect.top, rect.bottom, area.top, area.bottom );
-    return pt;
+    ret.x = max( area.left, min( area.right - 1, ret.x ));
+    ret.y = max( area.top, min( area.bottom - 1, ret.y ));
+    return ret;
 }
 
 /* map a point that the game has chosen to the screen */
@@ -223,7 +281,7 @@ POINT map_point_picture_to_raw( POINT pt )
     RECT area, rect, clip;
     POINT raw;
 
-    if (!get_picture( &area, &rect ) || !PtInRect( &area, pt )) return pt;
+    if (!get_picture_at( pt, &area, &rect )) return pt;
 
     raw.x = map_coord( pt.x, area.left, area.right, rect.left, rect.right );
     raw.y = map_coord( pt.y, area.top, area.bottom, rect.top, rect.bottom );
@@ -236,6 +294,7 @@ POINT map_point_picture_to_raw( POINT pt )
     picture.warp_game = pt;
     picture.warp_raw = raw;
     picture.warp_time = NtGetTickCount();
+    picture.last = raw;
     pthread_mutex_unlock( &picture_lock );
     return raw;
 }
@@ -257,19 +316,13 @@ static RECT map_rect( const RECT *rect, const RECT *from, const RECT *to )
     return ret;
 }
 
-static BOOL contains_rect( const RECT *outer, const RECT *inner )
-{
-    return outer->left <= inner->left && outer->right >= inner->right &&
-           outer->top <= inner->top && outer->bottom >= inner->bottom;
-}
-
 /* Map a clip rectangle that the game has chosen to the screen. One for the whole window stays:
  * the pointer may go over the bars then, and drivers don't have to hold it. */
 RECT map_clip_picture_to_raw( RECT clip )
 {
     RECT area, rect, inside;
 
-    if (!get_picture( &area, &rect ) || contains_rect( &clip, &area )) return clip;
+    if (!get_picture( &clip, &area, &rect ) || contains_rect( &clip, &area )) return clip;
     if (!intersect_rect( &inside, &clip, &area )) return clip;
     return map_rect( &inside, &area, &rect );
 }
@@ -279,7 +332,7 @@ RECT map_clip_raw_to_picture( RECT clip )
 {
     RECT area, rect, inside;
 
-    if (!get_picture( &area, &rect ) || contains_rect( &clip, &area )) return clip;
+    if (!get_picture( &clip, &area, &rect ) || contains_rect( &clip, &area )) return clip;
     if (!intersect_rect( &inside, &clip, &rect )) return clip;
     return map_rect( &inside, &rect, &area );
 }

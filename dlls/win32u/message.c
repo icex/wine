@@ -2496,7 +2496,7 @@ static BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware
     POINT pt = {LOWORD(msg->lParam), HIWORD(msg->lParam)};
     RECT rect;
 
-    pt = map_point_raw_to_picture( pt );
+    pt = map_point_raw_to_picture( pt, msg->time );
     SetRect( &rect, pt.x, pt.y, pt.x, pt.y );
     rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
     msg->lParam = MAKELPARAM(rect.left, rect.top);
@@ -2890,7 +2890,7 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
                                       HWND hwnd_filter, UINT first, UINT last, BOOL remove )
 {
     struct ntuser_thread_info *thread_info = NtUserGetThreadInfo();
-    POINT pt = map_point_raw_to_picture( msg->pt );
+    POINT pt = map_point_raw_to_picture( msg->pt, msg->time );
     RECT rect = {pt.x, pt.y, pt.x, pt.y};
     UINT context;
     BOOL ret = FALSE;
@@ -3145,7 +3145,7 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             }
             else if (info.msg.message == WH_MOUSE_LL && size >= sizeof(msg_data->hardware))
             {
-                POINT pt = map_point_raw_to_picture( info.msg.pt );
+                POINT pt = map_point_raw_to_picture( info.msg.pt, info.msg.time );
                 RECT rect = {pt.x, pt.y, pt.x, pt.y};
                 MSLLHOOKSTRUCT hook;
 

@@ -775,7 +775,7 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
     if (!pt) return FALSE;
     if (!get_raw_cursor_pos( pt )) return FALSE;
 
-    *pt = map_point_raw_to_picture( *pt );
+    *pt = map_point_raw_to_picture( *pt, NtGetTickCount() );
     SetRect( &rect, pt->x, pt->y, pt->x, pt->y );
     rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
     *pt = *(POINT *)&rect.left;
