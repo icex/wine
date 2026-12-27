@@ -125,6 +125,19 @@ static const BYTE array_gamepad[] =
     0x05,0x09, 0x19,0x01, 0x29,0x0c, 0x15,0x01, 0x25,0x0c, 0x75,0x08, 0x95,0x02, 0x81,0x00, 0xc0,
 };
 
+static const BYTE array_joystick[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x09,0x30, 0x09,0x31, 0x15,0x00, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x02, 0x81,0x02,
+    0x05,0x09, 0x19,0x01, 0x29,0x0c, 0x15,0x01, 0x25,0x0c, 0x75,0x08, 0x95,0x02, 0x81,0x00, 0xc0,
+};
+
+/* 65535 bytes of padding before X, whose offset wraps to where a report id would be */
+static const BYTE huge[] =
+{
+    0x05,0x01, 0x09,0x05, 0xa1,0x01, 0x75,0x08, 0x96,0xff,0xff, 0x81,0x03,
+    0x09,0x30, 0x16,0x00,0x80, 0x26,0xff,0x7f, 0x75,0x10, 0x95,0x01, 0x81,0x02, 0xc0,
+};
+
 /* X, Y, a relative wheel, buttons */
 static const BYTE relative_wheel[] =
 {
@@ -490,6 +503,45 @@ static void test_held_on_gamepad(void)
     pad_filter_destroy( filter );
 }
 
+/* on a joystick, a place in the array is not one button that can stay on */
+static void test_array(void)
+{
+    struct pad_filter *filter = create( array_joystick, sizeof(array_joystick), 0x1234, 10 );
+    BYTE report[4] = {0x80, 0x80, 0x03};
+    BOOL held;
+
+    if (!filter) { ok( 0, "no filter" ); return; }
+
+    /* 3 is on, 5 is pressed in the bar, 3 is let go after it and 5 takes its place */
+    pad_filter_pause( filter, 0, report, 4 );
+    report[3] = 0x05;
+    pad_filter_watch( filter, 0, report, 4 );
+    pad_filter_hold( filter, 0, report, 4 );
+    pad_filter_apply( filter, 0, report, 4 );
+    memcpy( report, "\x80\x80\x05\x00", 4 );
+    held = pad_filter_apply( filter, 0, report, 4 );
+    expect( report, (const BYTE *)"\x80\x80\x00\x00", 4 );
+    ok( held, "5 forgotten" );
+    held = pad_filter_apply( filter, 0, report, 4 );
+    ok( !held, "still held" );
+    memcpy( report, "\x80\x80\x05\x00", 4 );
+    pad_filter_apply( filter, 0, report, 4 );
+    expect( report, (const BYTE *)"\x80\x80\x05\x00", 4 );
+    pad_filter_destroy( filter );
+}
+
+/* without the check of the offset this crashes */
+static void test_wrapped_offset(void)
+{
+    struct pad_filter *filter = create( huge, sizeof(huge), 0x1234, 11 );
+    BYTE report[8] = "\x11\x11\x11\x11\x11\x11\x11";
+
+    if (!filter) { ok( 0, "no filter" ); return; }
+    pad_filter_release( filter, 0, report, 8 );
+    expect( report, (const BYTE *)"\x11\x11\x11\x11\x11\x11\x11", 8 );
+    pad_filter_destroy( filter );
+}
+
 static void test_relative(void)
 {
     /* X Y, a wheel that turned by 5, buttons */
@@ -515,7 +567,9 @@ int main(void)
     test_latched( sdl_wheel, sizeof(struct sdl_wheel_report), 1 );
     test_latched( sdl_flight_stick, sizeof(struct sdl_report), 1 );
     test_held_on_gamepad();
+    test_array();
     test_relative();
+    test_wrapped_offset();
     ok( !create( mouse, sizeof(mouse), 0x1234, 0x0002 ), "a mouse is a gamepad" );
 
     printf( "filter_test: %d failed\n", failures );

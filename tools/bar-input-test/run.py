@@ -6,7 +6,8 @@
 Plugs a virtual pad (virtual_pad.py) into a private /dev, runs padtest.exe in a
 new prefix on a private X server, and plays the overlay's part by writing the
 "input" file of FERESTRE_BAR_DIR. The joysticks are hidraw-stick, hidraw-pedals,
-sdl-stick, sdl-wheel and sdl-pedals. Runs as root in a container that has
+sdl-stick, sdl-wheel and sdl-pedals. sdl-untouched, sdl-split and evdev-untouched
+are pads that nobody touched before the program started. Runs as root in a container that has
 /dev/uinput and /dev/uhid and its own /dev; Wine itself runs as user 1000.
 README.md has the command.
 
@@ -449,6 +450,85 @@ def scenario(bus, bar):
     pad.set(b=0)
     time.sleep(SETTLE)
     bus.arrives("button arrives after plugging again and resuming", b=1)
+    if bus.name.startswith("hidraw"):
+        odd_sizes(bus, bar)
+
+
+def odd_sizes(bus, bar):
+    """Reports that are not as long as the descriptor says. Wine ignores short ones, and the end of long ones."""
+    pad = bus.pad
+    whole = pad.report
+    for size in (0, 1, 5):
+        pad.send(whole[:size])
+    pad.extra = 40
+    bus.arrives("too long a report arrives", a=1)
+    bar.pause()
+    time.sleep(SETTLE)
+    start = time.monotonic()
+    pad.set(a=1, lx=1)
+    pad.send(whole[:1])
+    pad.set(a=0, lx=0)
+    time.sleep(SETTLE)
+    bus.silent("nothing of too long and too short a report arrives while paused", start)
+    bar.pause(0)
+    time.sleep(SETTLE)
+    bus.arrives("too long a report arrives after the pause", a=1)
+    pad.extra = 0
+    bus.arrives("the right length still arrives", a=1)
+
+
+def untouched_scenario(name, session, bar):
+    """The left stick of a pad that says it is a joystick is let go for the game, also when the first that Wine
+    hears of the pad is a push of the stick, or a button."""
+    split = name == "sdl-split"
+    if split:
+        key = r"HKLM\System\CurrentControlSet\Services\winebus"
+        session.popen([session.wine, "reg", "add", key, "/v", "Split Controllers", "/t", "REG_DWORD", "/d", "1", "/f"],
+                      {}, stdout=subprocess.DEVNULL).wait()
+        session.stop_wine()
+
+    # the button of a split controller is on its first half, and the stick on the second
+    for first in ("stick",) if split else ("stick", "button"):
+        pad = virtual_pad.UNTOUCHED[name]()
+        program = Program(session, {"FERESTRE_BAR_DIR": session.bar_dir})
+        deadline = time.monotonic() + 90
+        while program.state.get("dinput", "none") == "none":
+            if time.monotonic() > deadline:
+                sys.exit(f"FAIL {name}: the pad was not found, see {program.state}")
+            time.sleep(0.1)
+        time.sleep(2)
+
+        def stick(what, x, y):
+            """X and Y, 0 to 255. Raw input has the reports of both halves of a split controller."""
+            time.sleep(SETTLE)
+            if split:
+                raw = bytes.fromhex(program.state.get("raw", ""))[1:].ljust(8, b"\0")
+                seen = [(value + 32768) / 257 for value in struct.unpack_from("<2i", raw)]
+            else:
+                seen = [int(value) / 257 for value in re.findall(r"\b[xy]=(\d+)", program.state["dinput"])]
+            check(f"{name}, {first} first: {what}", all(abs(a - b) <= 1 for a, b in zip(seen, (x, y))),
+                  f"{seen}, expected {x} {y}, {program.state}")
+
+        if first == "button":
+            pad.set(a=1)
+            pad.set(a=0)
+        for again in ("", ", again"):
+            pad.set(lx=0.3)
+            time.sleep(0.02)
+            pad.set(lx=1)
+            stick("the stick arrives" + again, 255, 128)
+            bar.pause()
+            stick("pausing releases it" + again, 128, 128)
+            pad.set(lx=0)
+            time.sleep(0.02)
+            pad.set(ly=1)
+            stick("still released" + again, 128, 128)
+            bar.pause(0)
+            stick("resumed" + again, 128, 255)
+            pad.set(ly=0)
+            stick("let go" + again, 128, 128)
+        pad.unplug()
+        session.stop_wine()
 
 
 def keyboard(program, bar):
@@ -635,7 +715,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wine", required=True)
     parser.add_argument("--exe", required=True)
-    parser.add_argument("--bus", required=True, choices=[*virtual_pad.BUSES, *virtual_pad.STICKS])
+    parser.add_argument("--bus", required=True, choices=[*virtual_pad.BUSES, *virtual_pad.STICKS, *virtual_pad.UNTOUCHED])
     parser.add_argument("--cost", action="store_true", help="only measure processor time")
     parser.add_argument("--trace", action="store_true", help="keep a +hid trace in the printed directory")
     args = parser.parse_args()
@@ -651,6 +731,12 @@ def main():
     enabled = {"FERESTRE_BAR_DIR": session.bar_dir}
     if args.trace:
         enabled["WINEDEBUG"] = "trace+hid"
+
+    if args.bus in virtual_pad.UNTOUCHED:
+        untouched_scenario(args.bus, session, bar)
+        session.x.terminate()
+        print(f"{len(failures)} failed")
+        return 1 if failures else 0
 
     # Without the variable nothing is held, whatever the file says.
     bus = Bus(args.bus, session, {})

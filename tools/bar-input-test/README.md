@@ -15,11 +15,15 @@ releases and holds the controls. Nothing here is built with Wine.
   throttles and pedals have no rest position that the driver could know, so they
   stay where they are during the pause. A gear lever or a switch that was on
   before it is on again afterwards.
+  `sdl-untouched`, `sdl-split` and `evdev-untouched` are pads that nobody has
+  touched since they were plugged in, for which the kernel has every axis at 0.
+  `hidraw-no-id` has no id in its reports. Both `hidraw` pads also send reports
+  that are longer and shorter than their descriptor says.
   Each run also uses the keyboard and the mouse of its private X server, for
   what `dlls/winex11.drv/bar.c` does: the mouse is the bar's while it is open.
 - `filter_test.c` checks `pad_filter.c` against the reports of DualShock 4,
   DualSense and Xbox pads over Bluetooth, written from their documented layout,
-  and of sticks, wheels and pedals.
+  and of sticks, wheels, pedals and arrays of buttons.
 
 They need a Wine tree or runtime with the `winebus` to test, and run as root in a
 container with its own `/dev`, so that Wine finds no real device. Never pass

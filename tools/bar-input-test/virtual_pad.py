@@ -117,6 +117,33 @@ class Pedals(UinputPad):
         self.set(gas=0, brake=0, clutch=0)
 
 
+class UntouchedPad(UinputPad):
+    """A gamepad that says it is a joystick. The kernel has its axes at 0 until it first sends something."""
+
+    ABS = dict(lx=(0, 0, 255), ly=(1, 0, 255), rx=(2, 0, 255), ry=(5, 0, 255))
+    BTN = dict(a=0x120, b=0x121)
+
+    def __init__(self, vendor, product, name):
+        self.state = {name: 0 for name in [*self.ABS, *self.BTN]}
+        super().__init__(vendor, product, name)
+
+    def set(self, **state):
+        """Like a report of a real pad, always with everything in it."""
+        self.state.update(state)
+        super().set(**{name: (128.5 + int(value * 127)) / 32767 if name in self.ABS else value
+                       for name, value in self.state.items()})
+
+
+class SplitPad(UntouchedPad):
+    """Eight axes, of which Wine makes two devices. The first has pedals on X and Y, the second a stick."""
+
+    ABS = dict(left=(0, 0, 255), right=(1, 0, 255), z=(2, 0, 255), rx=(3, 0, 255), ry=(4, 0, 255), rz=(5, 0, 255),
+               lx=(6, 0, 255), ly=(7, 0, 255))
+
+    def set(self, **state):
+        super().set(left=-1.01, right=-1.01, **state)
+
+
 # Report 1: X Y Z RZ sticks and RX RY triggers, unsigned bytes, a hat and 12 buttons.
 HID_DESCRIPTOR = bytes.fromhex(
     "05010905a1018501"
@@ -129,9 +156,11 @@ class UhidPad:
     """A pad with no kernel driver of its own, read through hidraw."""
 
     DESCRIPTOR = HID_DESCRIPTOR
+    HAS_ID = True
     BUTTONS = dict(a=0, b=1, x=2, y=3, tl=4, tr=5, select=6, start=7, thumbl=8, thumbr=9)
 
     def __init__(self, vendor, product, name):
+        self.extra = 0  # bytes to send after what the descriptor says
         self.state = dict(lx=0, ly=0, rx=0, ry=0, lt=0, rt=0, hat_x=0, hat_y=0, throttle=0, twist=0, gas=0, brake=0, clutch=0)
         self.fd = os.open("/dev/uhid", os.O_RDWR | os.O_NONBLOCK)
         uniq = "ferestre-bar-%d" % time.monotonic_ns()
@@ -159,6 +188,10 @@ class UhidPad:
         buttons = sum(1 << bit for name, bit in self.BUTTONS.items() if s.get(name))
         axes = self.axes(s, stick)
         report = struct.pack(f"<{len(axes) + 1}BH", 1, *axes, hats[s["hat_x"], s["hat_y"]] | buttons << 4)
+        self.report = report if self.HAS_ID else report[1:]
+        self.send(self.report + b"\xaa" * self.extra)
+
+    def send(self, report):
         os.write(self.fd, struct.pack("<IH", 12, len(report)) + report)
 
     def axes(self, s, stick):
@@ -168,6 +201,13 @@ class UhidPad:
         os.write(self.fd, struct.pack("<I", 1))
         os.close(self.fd)
         os.unlink(self.node)
+
+
+class UhidPadWithoutId(UhidPad):
+    """The same pad, with no id in its report."""
+
+    DESCRIPTOR = HID_DESCRIPTOR.replace(bytes.fromhex("8501"), b"")
+    HAS_ID = False
 
 
 class UhidStick(UhidPad):
@@ -198,8 +238,15 @@ STICKS = {
     "sdl-stick": lambda: FlightStick(0x044F, 0x0402, "Ferestre test stick"),
     "sdl-wheel": lambda: Wheel(0x046D, 0xC262, "Ferestre test wheel"),
 }
+# Pads that nobody has touched since they were plugged in
+UNTOUCHED = {
+    "sdl-untouched": lambda: UntouchedPad(0x0079, 0x0006, "Ferestre test untouched pad"),
+    "sdl-split": lambda: SplitPad(0x0079, 0x0006, "Ferestre test split pad"),
+    "evdev-untouched": lambda: UntouchedPad(0x28DE, 0x11FF, "Ferestre test untouched pad"),
+}
 BUSES = {
     "sdl": lambda: UinputPad(0x045E, 0x028E, "Ferestre test pad"),
     "evdev": lambda: UinputPad(0x28DE, 0x11FF, "Microsoft X-Box 360 pad 0"),
     "hidraw": lambda: UhidPad(0x1209, 0x0F01, "Ferestre test HID pad"),
+    "hidraw-no-id": lambda: UhidPadWithoutId(0x1209, 0x0F01, "Ferestre test HID pad"),
 }
