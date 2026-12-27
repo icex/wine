@@ -87,7 +87,8 @@ static LONG control_centre( const struct control *control )
 
 static BOOL control_fits( const struct control *control, BYTE id, ULONG length )
 {
-    return control->id == id && control->bit + control->size <= length * 8;
+    /* the offset of a report without an id can be 8 bits before its start, if its descriptor makes the parser wrap */
+    return control->id == id && control->bit < length * 8 && control->size <= length * 8 - control->bit;
 }
 
 static LONG control_get( const struct control *control, const BYTE *report )
