@@ -1137,6 +1137,8 @@ enum
     NtUserCallOneParam_UnregisterTouchWindow,
     /* temporary exports */
     NtUserGetDeskPattern,
+    /* for the graphics drivers */
+    NtUserCallOneParam_GetRawCursorPos,
 };
 
 static inline HICON NtUserCreateCursorIcon( BOOL is_icon )
@@ -1213,6 +1215,11 @@ static inline NTSTATUS NtUserD3DKMTOpenAdapterFromGdiDisplayName( D3DKMT_OPENADA
 static inline BOOL NtUserGetAsyncKeyboardState( BYTE state[256] )
 {
     return NtUserCallOneParam( (UINT_PTR)state, NtUserCallOneParam_GetAsyncKeyboardState );
+}
+
+static inline BOOL NtUserGetRawCursorPos( POINT *pt )
+{
+    return NtUserCallOneParam( (UINT_PTR)pt, NtUserCallOneParam_GetRawCursorPos );
 }
 
 /* NtUserCallTwoParam codes, not compatible with Windows */

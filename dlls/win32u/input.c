@@ -618,6 +618,7 @@ static void update_mouse_coords( INPUT *input )
 
     if (input->mi.dwFlags & MOUSEEVENTF_ABSOLUTE)
     {
+        POINT pt;
         RECT rc;
 
         if (input->mi.dwFlags & MOUSEEVENTF_VIRTUALDESK)
@@ -627,6 +628,11 @@ static void update_mouse_coords( INPUT *input )
 
         input->mi.dx = rc.left + ((input->mi.dx * (rc.right - rc.left)) >> 16);
         input->mi.dy = rc.top  + ((input->mi.dy * (rc.bottom - rc.top)) >> 16);
+        pt.x = input->mi.dx;
+        pt.y = input->mi.dy;
+        pt = map_point_picture_to_raw( pt );
+        input->mi.dx = pt.x;
+        input->mi.dy = pt.y;
     }
     else
     {
@@ -713,6 +719,7 @@ BOOL WINAPI NtUserSetCursorPos( INT x, INT y )
     INT prev_x, prev_y, new_x, new_y;
 
     rect = map_rect_virt_to_raw( rect, get_thread_dpi() );
+    *(POINT *)&rect.left = map_point_picture_to_raw( *(POINT *)&rect.left );
     SERVER_START_REQ( set_cursor )
     {
         req->flags = SET_CURSOR_POS;
@@ -746,27 +753,33 @@ static BOOL get_shared_cursor_pos( POINT *pt, DWORD *last_change )
     return !status;
 }
 
+/* the pointer's place in raw coordinates, for the graphics drivers */
+BOOL get_raw_cursor_pos( POINT *pt )
+{
+    DWORD last_change = 0;
+
+    if (!get_shared_cursor_pos( pt, &last_change )) return FALSE;
+
+    /* query new position from graphics driver if we haven't updated recently */
+    if (NtGetTickCount() - last_change > 100) return user_driver->pGetCursorPos( pt );
+    return TRUE;
+}
+
 /***********************************************************************
  *	     NtUserGetCursorPos (win32u.@)
  */
 BOOL WINAPI NtUserGetCursorPos( POINT *pt )
 {
-    BOOL ret = TRUE;
-    DWORD last_change = 0;
     RECT rect;
 
     if (!pt) return FALSE;
+    if (!get_raw_cursor_pos( pt )) return FALSE;
 
-    if (!get_shared_cursor_pos( pt, &last_change )) return FALSE;
-
-    /* query new position from graphics driver if we haven't updated recently */
-    if (NtGetTickCount() - last_change > 100) ret = user_driver->pGetCursorPos( pt );
-    if (!ret) return FALSE;
-
+    *pt = map_point_raw_to_picture( *pt );
     SetRect( &rect, pt->x, pt->y, pt->x, pt->y );
     rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
     *pt = *(POINT *)&rect.left;
-    return ret;
+    return TRUE;
 }
 
 /***********************************************************************
@@ -2778,7 +2791,7 @@ BOOL WINAPI NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, UINT_P
     return FALSE;
 }
 
-static BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type )
+BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type )
 {
     struct object_lock lock = OBJECT_LOCK_INIT;
     const desktop_shm_t *desktop_shm;
@@ -2789,7 +2802,7 @@ static BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type )
     while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
         *rect = wine_server_get_rect( desktop_shm->cursor.clip );
 
-    if (!status && type == MDT_EFFECTIVE_DPI) *rect = map_rect_raw_to_virt( *rect, dpi );
+    if (!status && type == MDT_EFFECTIVE_DPI) *rect = map_rect_raw_to_virt( map_clip_raw_to_picture( *rect ), dpi );
     return !status;
 }
 
@@ -2884,7 +2897,7 @@ BOOL WINAPI NtUserClipCursor( const RECT *rect )
             rect = &full_rect;
         }
 
-        new_rect = map_rect_virt_to_raw( *rect, dpi );
+        new_rect = map_clip_picture_to_raw( map_rect_virt_to_raw( *rect, dpi ));
         rect = &new_rect;
     }
 

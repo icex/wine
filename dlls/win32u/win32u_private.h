@@ -92,6 +92,8 @@ extern BOOL enable_mouse_in_pointer;
 extern BOOL grab_pointer;
 extern BOOL grab_fullscreen;
 extern HWND get_active_window(void);
+extern BOOL get_raw_cursor_pos( POINT *pt );
+extern BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type );
 extern HWND get_capture(void);
 extern HWND get_focus(void);
 extern DWORD get_input_state(void);
@@ -270,6 +272,13 @@ extern NTSTATUS get_shared_input( UINT tid, struct object_lock *lock, const inpu
 
 extern BOOL is_virtual_desktop(void);
 extern BOOL is_service_process(void);
+
+/* picture.c */
+extern BOOL keep_picture_shape( HWND hwnd, UINT width, UINT height );
+extern POINT map_point_raw_to_picture( POINT pt );
+extern POINT map_point_picture_to_raw( POINT pt );
+extern RECT map_clip_picture_to_raw( RECT clip );
+extern RECT map_clip_raw_to_picture( RECT clip );
 
 /* window.c */
 struct tagWND;

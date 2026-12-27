@@ -565,6 +565,15 @@ NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
         return STATUS_SUCCESS;
     }
 
+    case D3DKMT_ESCAPE_KEEP_PICTURE_SHAPE_WINE:
+    {
+        struct { UINT width, height; BOOL keep; } *params = desc->pPrivateDriverData;
+
+        if (desc->PrivateDriverDataSize != sizeof(*params)) return STATUS_INVALID_PARAMETER;
+        params->keep = keep_picture_shape( UlongToHandle( desc->hContext ), params->width, params->height );
+        return STATUS_SUCCESS;
+    }
+
     default:
         FIXME( "(%p): stub\n", desc );
         return STATUS_NO_MEMORY;
