@@ -942,6 +942,7 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
     if (ext->state != DEVICE_STATE_STARTED)
     {
         RtlLeaveCriticalSection(&ext->cs);
+        RtlFreeHeap(GetProcessHeap(), 0, report);
         return;
     }
 
@@ -951,6 +952,7 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
     {
         WARN("Ignoring report with unexpected id %#x\n", *report_buf);
         RtlLeaveCriticalSection(&ext->cs);
+        RtlFreeHeap(GetProcessHeap(), 0, report);
         return;
     }
 
@@ -962,7 +964,8 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
 
     list_add_tail(&ext->reports, &report->entry);
 
-    memcpy(last_report->buffer, report_buf, report_len);
+    /* a device can send more than its descriptor says */
+    memcpy(last_report->buffer, report_buf, min(report_len, last_report->length));
 
     if ((irp = pop_pending_read(ext)))
     {
