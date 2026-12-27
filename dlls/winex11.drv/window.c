@@ -1836,6 +1836,11 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
     case MAKELONG(WithdrawnState, NormalState):
         remove_startup_notification( data );
         set_wm_hints( data );
+        /* Window managers remove _NET_WM_STATE from a window when it is withdrawn, also on its way from
+         * IconicState to NormalState, and we may not have been told yet. Always set it again then, or
+         * a fullscreen window comes back as big as the work area. */
+        if (data->managed && !data->embedded && !data->wm_state_serial && data->pending_state.net_wm_state)
+            data->pending_state.net_wm_state = ~0u;
         update_net_wm_states( data );
         sync_window_style( data );
         update_fullscreen_monitors( data, FALSE );
