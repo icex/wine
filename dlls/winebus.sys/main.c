@@ -809,6 +809,7 @@ static void update_pad_state(struct device_extension *ext)
         }
         else
         {
+            pad_filter_stop(ext->pad_filter, i, report->buffer, report->length);
             pad_filter_hold(ext->pad_filter, i, report->buffer, report->length);
             pad_filter_apply(ext->pad_filter, i, report->buffer, report->length);
         }

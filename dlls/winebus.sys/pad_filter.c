@@ -28,7 +28,8 @@
 enum control_type
 {
     CONTROL_LEFT,    /* an axis with no known rest position, such as a throttle or a pedal: left where it is */
-    CONTROL_FREE,    /* sticks, balls, gyroscope: released on pause, never held */
+    CONTROL_FREE,    /* sticks, gyroscope: released on pause, never held */
+    CONTROL_MOTION,  /* balls, relative wheels and dials: how far they moved, not where they are */
     CONTROL_BUTTON,  /* pressed when different from its rest value */
     CONTROL_HAT,     /* pressed when inside its logical range */
     CONTROL_TRIGGER, /* pressed when away from its rest value */
@@ -120,6 +121,7 @@ static BOOL control_is_pressed( const struct control *control, const BYTE *repor
     {
     case CONTROL_LEFT: return FALSE;
     case CONTROL_FREE: return FALSE;
+    case CONTROL_MOTION: return FALSE;
     case CONTROL_BUTTON: return value != control->rest;
     case CONTROL_HAT: return value >= control->min && value <= control->max;
     /* a worn trigger may never come back to zero */
@@ -179,7 +181,7 @@ static BOOL add_value( struct pad_filter *filter, const struct hid_value_caps *c
     if (max < min && caps->bit_size < 32) max &= (1u << caps->bit_size) - 1;
 
     if (!(caps->flags & HID_VALUE_CAPS_IS_ABSOLUTE))
-        return !!add_control( filter, CONTROL_FREE, caps->report_id, bit, caps->bit_size, min, max, 0 );
+        return !!add_control( filter, CONTROL_MOTION, caps->report_id, bit, caps->bit_size, min, max, 0 );
 
     if (caps->usage_page == HID_USAGE_PAGE_SIMULATION)
     {
@@ -552,6 +554,14 @@ void pad_filter_release( const struct pad_filter *filter, BYTE id, BYTE *report,
         if (control->type != CONTROL_LEFT && control_fits( control, id, length ))
             control_set( control, report, control->rest );
     sony_update_checksum( filter, id, report, length );
+}
+
+void pad_filter_stop( const struct pad_filter *filter, BYTE id, BYTE *report, ULONG length )
+{
+    const struct control *control, *end = filter->controls + filter->count;
+
+    for (control = filter->controls; control != end; control++)
+        if (control->type == CONTROL_MOTION && control_fits( control, id, length )) control_set( control, report, 0 );
 }
 
 void pad_filter_pause( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length )
