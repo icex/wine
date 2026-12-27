@@ -1921,6 +1921,16 @@ static BOOL X11DRV_RawButtonEvent( XGenericEventCookie *cookie )
     map_raw_event_coords( event, &input, TRUE );
 
     NtUserSendHardwareInput( 0, SEND_HWMSG_NO_MSG, &input, 0 );
+
+    if (event->evtype == XI_RawButtonRelease && x11drv_bar_is_open())
+    {
+        /* The bar has the pointer grabbed, and gets the ButtonRelease of what went down in the game.
+         * Without its message the button would stay down, also in the key state. */
+        input.mi.dwFlags = button_flags[button];
+        input.mi.dx      = 0;
+        input.mi.dy      = 0;
+        NtUserSendHardwareInput( 0, SEND_HWMSG_NO_RAW, &input, 0 );
+    }
     return TRUE;
 }
 
