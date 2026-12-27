@@ -58,6 +58,8 @@ struct control
     BYTE id;
     BOOL unseen; /* an axis whose type is told by where the pad first has it */
     BOOL held;
+    BOOL latches; /* a button that can be a gear lever or a switch, and stay on by itself */
+    LONG before;  /* where that was when the pause began, or its rest value once it has moved */
     UINT bit;   /* from the start of the report, as the bus sends it */
     UINT size;
     LONG min;
@@ -244,7 +246,11 @@ static BOOL add_caps( struct pad_filter *filter, const struct hid_value_caps *ca
         else if (is_button_page( caps->usage_page ))
         {
             LONG rest = HID_VALUE_CAPS_IS_ARRAY( caps ) ? caps->null_value : 0;
-            if (!add_control( filter, CONTROL_BUTTON, caps->report_id, bit, caps->bit_size, 0, 0, rest )) return FALSE;
+            struct control *control;
+
+            if (!(control = add_control( filter, CONTROL_BUTTON, caps->report_id, bit, caps->bit_size, 0, 0, rest )))
+                return FALSE;
+            control->latches = type != PAD_GAMEPAD;
         }
     }
 
@@ -532,12 +538,35 @@ void pad_filter_release( const struct pad_filter *filter, BYTE id, BYTE *report,
     sony_update_checksum( filter, id, report, length );
 }
 
-void pad_filter_hold( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length )
+void pad_filter_pause( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length )
+{
+    struct control *control, *end = filter->controls + filter->count;
+
+    /* what is still held since the last pause was not on for the game */
+    for (control = filter->controls; control != end; control++)
+        if (control->latches && control_fits( control, id, length ))
+            control->before = control->held ? control->rest : control_get( control, report );
+}
+
+void pad_filter_watch( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length )
 {
     struct control *control, *end = filter->controls + filter->count;
 
     for (control = filter->controls; control != end; control++)
+        if (control->latches && control_fits( control, id, length ) && control_get( control, report ) != control->before)
+            control->before = control->rest;
+}
+
+void pad_filter_hold( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length )
+{
+    struct control *control, *end = filter->controls + filter->count;
+
+    pad_filter_watch( filter, id, report, length );
+    for (control = filter->controls; control != end; control++)
+    {
+        if (control->latches && control->before != control->rest) continue; /* it was on all along */
         if (control_fits( control, id, length ) && control_is_pressed( control, report )) control->held = TRUE;
+    }
 }
 
 BOOL pad_filter_apply( struct pad_filter *filter, BYTE id, BYTE *report, ULONG length )

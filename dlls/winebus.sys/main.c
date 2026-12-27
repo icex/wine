@@ -798,6 +798,7 @@ static void update_pad_state(struct device_extension *ext)
     for (i = 0; i < ARRAY_SIZE(ext->pad_reports); i++)
     {
         if (!ext->pad_reports[i]) continue;
+        if (paused) pad_filter_pause(ext->pad_filter, i, ext->pad_reports[i]->buffer, ext->pad_reports[i]->length);
         /* a Sony pad moves from one report to another that has everything */
         if (ext->desc.is_hidraw && ext->desc.vid == 0x054c && i != ext->pad_report_id) continue;
         if (!(report = copy_hid_report(ext->pad_reports[i]))) continue;
@@ -846,6 +847,7 @@ static BOOL filter_pad_report(struct device_extension *ext, struct hid_report *r
     case PAD_STATE_PLAYING:
         break;
     case PAD_STATE_PAUSED:
+        pad_filter_watch(ext->pad_filter, id, report->buffer, report->length);
         if (!ext->pad_released[id] ? known || now - ext->pad_time >= PAD_NEW_INTERVAL
                                    : ext->pad_is_new && now - ext->pad_time >= PAD_NEW_INTERVAL)
         {

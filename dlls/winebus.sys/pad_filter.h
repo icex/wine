@@ -28,7 +28,12 @@ extern BOOL pad_filter_learn( struct pad_filter *filter, BYTE id, const BYTE *re
 /* buttons up, sticks centred, triggers zero, throttles and pedals as they are */
 extern void pad_filter_release( const struct pad_filter *filter, BYTE id, BYTE *report, ULONG length );
 
-/* remember what is pressed in this report, to hide it until it is let go */
+/* A gear lever or a switch is a button that stays on. Unless this is a gamepad, remember what is on when the
+ * pause begins, and forget what changes in the reports that come during it. */
+extern void pad_filter_pause( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length );
+extern void pad_filter_watch( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length );
+
+/* remember what is pressed in this report, to hide it until it is let go, but not what was on all along */
 extern void pad_filter_hold( struct pad_filter *filter, BYTE id, const BYTE *report, ULONG length );
 /* hide what is still held, returns FALSE once nothing is, for any report id */
 extern BOOL pad_filter_apply( struct pad_filter *filter, BYTE id, BYTE *report, ULONG length );
