@@ -106,6 +106,33 @@ static const BYTE pedals[] =
     0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02, 0xc0,
 };
 
+/* X, Y and Z on a plain joystick, as pedals of their own have them */
+static const BYTE usb_pedals[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x09,0x30, 0x09,0x31, 0x09,0x32, 0x15,0x00, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x03, 0x81,0x02,
+    0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02, 0xc0,
+};
+static const BYTE sdl_pedals[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x05,0x01, 0x09,0x04, 0xa1,0x00, 0x85,0x01,
+    SDL_AXIS( 0x30 ), SDL_AXIS( 0x31 ), SDL_AXIS( 0x32 ), SDL_BUTTONS
+};
+
+/* X, Y and two of twelve buttons at a time, by their number */
+static const BYTE array_gamepad[] =
+{
+    0x05,0x01, 0x09,0x05, 0xa1,0x01, 0x09,0x30, 0x09,0x31, 0x15,0x00, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x02, 0x81,0x02,
+    0x05,0x09, 0x19,0x01, 0x29,0x0c, 0x15,0x01, 0x25,0x0c, 0x75,0x08, 0x95,0x02, 0x81,0x00, 0xc0,
+};
+
+/* X, Y, a relative wheel, buttons */
+static const BYTE relative_wheel[] =
+{
+    0x05,0x01, 0x09,0x04, 0xa1,0x01, 0x09,0x30, 0x09,0x31, 0x15,0x00, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x02, 0x81,0x02,
+    0x09,0x38, 0x15,0x81, 0x25,0x7f, 0x95,0x01, 0x81,0x06,
+    0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02, 0xc0,
+};
+
 static const BYTE mouse[] =
 {
     0x05,0x01, 0x09,0x02, 0xa1,0x01, 0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x08, 0x81,0x02,
@@ -270,7 +297,7 @@ static void test_six_axes(void)
 }
 
 /* What the game sees of 'state' while paused, after the pad was first heard of with 'first', and after resuming
- * with 'state' still there */
+ * with 'state' still there. The buttons in it are pressed during the pause. */
 static void check_pause( int line, const BYTE *descriptor, ULONG descriptor_size, UINT vid, UINT pid, const void *first,
                          const void *state, const void *paused, const void *resumed, UINT size )
 {
@@ -279,11 +306,14 @@ static void check_pause( int line, const BYTE *descriptor, ULONG descriptor_size
 
     if (!filter) { ok( 0, "line %d: no filter", line ); return; }
     pad_filter_learn( filter, *(const BYTE *)first == 1 ? 1 : 0, first, size );
+    pad_filter_pause( filter, *(const BYTE *)first == 1 ? 1 : 0, first, size );
     memcpy( report, state, size );
     pad_filter_learn( filter, *report == 1 ? 1 : 0, report, size );
     pad_filter_release( filter, *report == 1 ? 1 : 0, report, size );
     (expect)( line, report, paused, size );
     memcpy( report, state, size );
+    pad_filter_watch( filter, *report == 1 ? 1 : 0, report, size );
+    pad_filter_stop( filter, *report == 1 ? 1 : 0, report, size );
     pad_filter_hold( filter, *report == 1 ? 1 : 0, report, size );
     pad_filter_apply( filter, *report == 1 ? 1 : 0, report, size );
     (expect)( line, report, resumed, size );
@@ -295,6 +325,7 @@ static void check_pause( int line, const BYTE *descriptor, ULONG descriptor_size
 #include <pshpack1.h>
 struct sdl_report { BYTE id; LONG axes[6]; BYTE buttons; };
 struct sdl_wheel_report { BYTE id; LONG axes[4]; BYTE buttons; };
+struct sdl_pedals_report { BYTE id; LONG axes[3]; BYTE buttons; };
 #include <poppack.h>
 
 /* axes that are not the sticks and triggers of a gamepad */
@@ -346,6 +377,125 @@ static void test_axes_without_rest(void)
     }
 }
 
+/* X and Y of a plain joystick: a stick, a d-pad or pedals */
+static void test_x_and_y(void)
+{
+    static const struct sdl_pedals_report pedals = {1, {-32768, -32768, -32768}}, braking = {1, {-32768, 5000, -32768}};
+
+    /* pedals: X accelerator, Y brake, Z clutch. At their maximum, at their minimum, and at either. */
+    check_pause( usb_pedals, 0x0eb7, 0x183b, "\xff\xff\xff\x00", "\xff\xff\xff\x00", "\xff\xff\xff\x00", "\xff\xff\xff\x00", 4 );
+    check_pause( usb_pedals, 0x0eb7, 0x183b, "\x00\x00\x00\x00", "\x00\x00\x00\x00", "\x00\x00\x00\x00", "\x00\x00\x00\x00", 4 );
+    check_pause( usb_pedals, 0x0eb7, 0x183b, "\xff\x00\x00\x00", "\xff\x00\x00\x00", "\xff\x00\x00\x00", "\xff\x00\x00\x00", 4 );
+    /* both half way later on does not make them a stick */
+    check_pause( usb_pedals, 0x0eb7, 0x183b, "\xff\xff\xff\x00", "\x80\x80\xff\x00", "\x80\x80\xff\x00", "\x80\x80\xff\x00", 4 );
+    check_pause( usb_pedals, 0x0eb7, 0x183b, "\xff\xff\xff\x00", "\x20\xff\xff\x00", "\x20\xff\xff\x00", "\x20\xff\xff\x00", 4 );
+    check_pause( sdl_pedals, 0x1234, 5, &pedals, &pedals, &pedals, &pedals, sizeof(pedals) );
+    check_pause( sdl_pedals, 0x1234, 5, &pedals, &braking, &braking, &braking, sizeof(pedals) );
+
+    /* a pad without a mapping, heard of when the d-pad on X and Y is pressed */
+    check_pause( usb_pedals, 0x1234, 6, "\x00\x80\x80\x00", "\x00\x80\x80\x00", "\x80\x80\x80\x00", "\x00\x80\x80\x00", 4 );
+    check_pause( usb_pedals, 0x1234, 6, "\x80\xff\x80\x00", "\x80\xff\x80\x00", "\x80\x80\x80\x00", "\x80\xff\x80\x00", 4 );
+    check_pause( usb_pedals, 0x1234, 6, "\x00\x80\x80\x00", "\xff\x00\x80\x00", "\x80\x80\x80\x00", "\xff\x00\x80\x00", 4 );
+    /* or when it is pressed into a corner, if triggers show that it is a gamepad */
+    check_pause( six_axes, 0x1234, 6, "\x00\xff\x80\x00\x00\x80\x33\x00", "\x00\xff\x80\x00\x00\x80\x33\x00",
+                 "\x80\x80\x80\x00\x00\x80\x33\x00", "\x00\xff\x80\x00\x00\x80\x33\x00", 8 );
+}
+
+/* one report during the pause, or after it: 'grace' is for as long as presses are still the bar's */
+static BYTE after_pause( struct pad_filter *filter, BYTE *report, ULONG size, BYTE buttons, BOOL grace, BOOL *held )
+{
+    report[size - 1] = buttons;
+    if (grace) pad_filter_hold( filter, *report == 1 ? 1 : 0, report, size );
+    *held = pad_filter_apply( filter, *report == 1 ? 1 : 0, report, size );
+    return report[size - 1];
+}
+
+static void during_pause( struct pad_filter *filter, BYTE *report, ULONG size, BYTE buttons, BOOL start )
+{
+    report[size - 1] = buttons;
+    if (start) pad_filter_pause( filter, *report == 1 ? 1 : 0, report, size );
+    else pad_filter_watch( filter, *report == 1 ? 1 : 0, report, size );
+    pad_filter_release( filter, *report == 1 ? 1 : 0, report, size );
+    ok( !report[size - 1], "buttons %02x while paused", report[size - 1] );
+}
+
+/* gear levers and switches are buttons that stay on */
+static void test_latched( int line, const BYTE *descriptor, ULONG descriptor_size, ULONG size, BYTE id )
+{
+    struct pad_filter *filter = create( descriptor, descriptor_size, 0x1234, 7 );
+    BYTE report[64] = {id}, seen;
+    BOOL held;
+
+    if (!filter) { ok( 0, "line %d: no filter", line ); return; }
+
+    /* on all along */
+    during_pause( filter, report, size, 0x01, TRUE );
+    during_pause( filter, report, size, 0x01, FALSE );
+    seen = after_pause( filter, report, size, 0x01, TRUE, &held );
+    ok( seen == 0x01 && !held, "line %d: on all along, got %02x, held %d", line, seen, held );
+
+    /* with another one pressed in the bar, which stays hidden until it is let go */
+    during_pause( filter, report, size, 0x01, TRUE );
+    during_pause( filter, report, size, 0x03, FALSE );
+    seen = after_pause( filter, report, size, 0x03, TRUE, &held );
+    ok( seen == 0x01 && held, "line %d: pressed in the bar, got %02x, held %d", line, seen, held );
+
+    /* the bar opens again before that */
+    during_pause( filter, report, size, 0x03, TRUE );
+    during_pause( filter, report, size, 0x03, FALSE );
+    seen = after_pause( filter, report, size, 0x03, TRUE, &held );
+    ok( seen == 0x01 && held, "line %d: opened again, got %02x, held %d", line, seen, held );
+    seen = after_pause( filter, report, size, 0x01, FALSE, &held );
+    ok( seen == 0x01 && !held, "line %d: let go, got %02x, held %d", line, seen, held );
+    seen = after_pause( filter, report, size, 0x03, FALSE, &held );
+    ok( seen == 0x03 && !held, "line %d: pressed again, got %02x, held %d", line, seen, held );
+
+    /* let go in the bar and pressed again there, like the buttons that open and close it */
+    during_pause( filter, report, size, 0x03, TRUE );
+    during_pause( filter, report, size, 0x01, FALSE );
+    during_pause( filter, report, size, 0x03, FALSE );
+    seen = after_pause( filter, report, size, 0x03, TRUE, &held );
+    ok( seen == 0x01 && held, "line %d: pressed again in the bar, got %02x, held %d", line, seen, held );
+    seen = after_pause( filter, report, size, 0x00, TRUE, &held );
+    ok( !seen && !held, "line %d: all let go, got %02x, held %d", line, seen, held );
+    /* just after it closed */
+    seen = after_pause( filter, report, size, 0x01, TRUE, &held );
+    ok( !seen && held, "line %d: pressed just after, got %02x, held %d", line, seen, held );
+    pad_filter_destroy( filter );
+}
+#define test_latched( d, size, id ) test_latched( __LINE__, d, sizeof(d), size, id )
+
+/* the fire button of a gamepad is never a switch */
+static void test_held_on_gamepad(void)
+{
+    struct pad_filter *filter = create( array_gamepad, sizeof(array_gamepad), 0x1234, 8 );
+    BYTE report[4] = {0x80, 0x80};
+    BOOL held;
+
+    if (!filter) { ok( 0, "no filter" ); return; }
+
+    /* the buttons are an array that counts from 1, so 0 is none */
+    pad_filter_release( filter, 0, report, 4 );
+    expect( report, (const BYTE *)"\x80\x80\x00\x00", 4 );
+    pad_filter_hold( filter, 0, report, 4 );
+    held = pad_filter_apply( filter, 0, report, 4 );
+    expect( report, (const BYTE *)"\x80\x80\x00\x00", 4 );
+    ok( !held, "nothing is held" );
+
+    during_pause( filter, report, 4, 0x05, TRUE );
+    during_pause( filter, report, 4, 0x05, FALSE );
+    ok( !after_pause( filter, report, 4, 0x05, TRUE, &held ) && held, "not hidden, %02x", report[3] );
+    ok( !after_pause( filter, report, 4, 0x00, FALSE, &held ) && !held, "still held" );
+    ok( after_pause( filter, report, 4, 0x05, FALSE, &held ) == 0x05, "hidden, %02x", report[3] );
+    pad_filter_destroy( filter );
+}
+
+static void test_relative(void)
+{
+    /* X Y, a wheel that turned by 5, buttons */
+    check_pause( relative_wheel, 0x1234, 9, "\x80\x80\x00\x00", "\x20\x80\x05\x01", "\x80\x80\x00\x00", "\x20\x80\x00\x00", 4 );
+}
+
 int main(void)
 {
     HMODULE hidparse = LoadLibraryA( "C:\\windows\\system32\\drivers\\hidparse.sys" );
@@ -360,6 +510,12 @@ int main(void)
     test_xbox_bluetooth();
     test_six_axes();
     test_axes_without_rest();
+    test_x_and_y();
+    test_latched( six_axes, 8, 0 );
+    test_latched( sdl_wheel, sizeof(struct sdl_wheel_report), 1 );
+    test_latched( sdl_flight_stick, sizeof(struct sdl_report), 1 );
+    test_held_on_gamepad();
+    test_relative();
     ok( !create( mouse, sizeof(mouse), 0x1234, 0x0002 ), "a mouse is a gamepad" );
 
     printf( "filter_test: %d failed\n", failures );

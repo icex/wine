@@ -11,11 +11,15 @@ releases and holds the controls. Nothing here is built with Wine.
   run: `sdl`, `evdev` (the pad of Steam Input) or `hidraw`. `--cost` measures
   processor time instead, `--trace` shows which bus Wine used.
   `hidraw-stick`, `sdl-stick` and `sdl-wheel` plug in a joystick, a flight stick
-  and a wheel instead: throttles and pedals have no rest position that the
-  driver could know, so they stay where they are during the pause.
+  and a wheel instead, `hidraw-pedals` and `sdl-pedals` pedals of their own:
+  throttles and pedals have no rest position that the driver could know, so they
+  stay where they are during the pause. A gear lever or a switch that was on
+  before it is on again afterwards.
+  Each run also uses the keyboard and the mouse of its private X server, for
+  what `dlls/winex11.drv/bar.c` does: the mouse is the bar's while it is open.
 - `filter_test.c` checks `pad_filter.c` against the reports of DualShock 4,
   DualSense and Xbox pads over Bluetooth, written from their documented layout,
-  and of sticks and wheels.
+  and of sticks, wheels and pedals.
 
 They need a Wine tree or runtime with the `winebus` to test, and run as root in a
 container with its own `/dev`, so that Wine finds no real device. Never pass

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """The in-game bar has the controller: check that a Windows program sees nothing of it.
 
-    run.py --wine <runtime>/files --exe padtest.exe --bus sdl|evdev|hidraw|hidraw-stick|sdl-stick|sdl-wheel [--cost]
+    run.py --wine <runtime>/files --exe padtest.exe --bus sdl|evdev|hidraw|<a joystick> [--cost]
 
 Plugs a virtual pad (virtual_pad.py) into a private /dev, runs padtest.exe in a
 new prefix on a private X server, and plays the overlay's part by writing the
-"input" file of FERESTRE_BAR_DIR. Runs as root in a container that has
+"input" file of FERESTRE_BAR_DIR. The joysticks are hidraw-stick, hidraw-pedals,
+sdl-stick, sdl-wheel and sdl-pedals. Runs as root in a container that has
 /dev/uinput and /dev/uhid and its own /dev; Wine itself runs as user 1000.
 README.md has the command.
 
@@ -201,6 +202,9 @@ def stick_scenario(bus, bar):
     if bus.name == "sdl-wheel":
         kept, released = dict(gas=0.75, brake=0.25), dict(lx=-1)
         axes = ("lx", "gas", "brake", "clutch")
+    elif bus.name.endswith("pedals"):
+        kept, released = dict(gas=0.75, brake=0.25), {}
+        axes = ("gas", "brake", "clutch")
     else:
         kept, released = dict(throttle=0.75), dict(lx=1, ry=-1, twist=-1)
         axes = ("lx", "ly", "throttle", "rx", "ry", "twist")
@@ -255,6 +259,39 @@ def stick_scenario(bus, bar):
     check(f"{bus.name}: back at rest", not bus.moved(), f"{program.state}, expected {bus.rest}")
     for axis in axes:
         bus.arrives(f"{axis} still arrives", **{axis: 0.5})
+
+    # a gear lever or a switch is a button that stays on, and is on again after the bar, also the second time
+    pad.set(tr=1)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: switched on before the pause", bus.moved() == set(bus.apis), str(program.state))
+    on = {api: program.state[api] for api in bus.apis}
+    for what in ("a switch", "the switch, a second time"):
+        bar.pause()
+        time.sleep(SETTLE)
+        check(f"{bus.name}: {what} is off while paused", not bus.moved(), f"{program.state}, expected {bus.rest}")
+        pad.set(a=1)
+        time.sleep(SETTLE)
+        bar.pause(0)
+        time.sleep(SETTLE)
+        bus.rest = on
+        check(f"{bus.name}: {what} is on again, and a button pressed in the bar is hidden", not bus.moved(),
+              f"{program.state}, expected {on}")
+        pad.set(a=0)
+        time.sleep(SETTLE)
+        bus.arrives("the button works again", a=1)
+        bus.rest = at_rest
+    bar.pause()
+    time.sleep(SETTLE)
+    pad.set(tr=0)
+    time.sleep(0.05)
+    pad.set(tr=1)
+    time.sleep(SETTLE)
+    bar.pause(0)
+    time.sleep(SETTLE)
+    check(f"{bus.name}: switched off and on in the bar, it is hidden", not bus.moved(), f"{program.state}, expected {bus.rest}")
+    pad.set(tr=0)
+    time.sleep(SETTLE)
+    bus.arrives("the switch works again", tr=1)
 
     # plugged in while paused, untouched but for a button
     bar.pause()
@@ -433,6 +470,138 @@ def keyboard(program, bar):
     time.sleep(SETTLE)
 
 
+def mouse(program, bar):
+    """The bar has the pointer grabbed on the private X server, and the game sees nothing of the mouse."""
+    x = ctypes.CDLL("libX11.so.6")
+    xtst = ctypes.CDLL("libXtst.so.6")
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    x.XDefaultRootWindow.restype = ctypes.c_ulong
+    display = ctypes.c_void_p(x.XOpenDisplay(b":77"))
+    none = ctypes.c_ulong(0)
+    root = ctypes.c_ulong(x.XDefaultRootWindow(display))
+    x.XCreateSimpleWindow.restype = ctypes.c_ulong
+    window = ctypes.c_ulong(x.XCreateSimpleWindow(display, root, 639, 479, 1, 1, 0, none, none))
+    x.XMapWindow(display, window)
+    focus, revert = ctypes.c_ulong(0), ctypes.c_int(0)
+
+    def sync():
+        x.XSync(display, 0)
+
+    def move(dx):
+        xtst.XTestFakeRelativeMotionEvent(display, dx, 0, none)
+        sync()
+
+    def button(down):
+        xtst.XTestFakeButtonEvent(display, 1, down, none)
+        sync()
+        time.sleep(SETTLE)
+
+    def send_press():
+        """A ButtonPress for the window that the pointer is in."""
+        child, at = root, [ctypes.c_int(0) for _ in range(4)]
+        found, inside, mask = ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_uint(0)
+        while child.value:
+            target = child
+            x.XQueryPointer(display, target, ctypes.byref(found), ctypes.byref(inside), *map(ctypes.byref, at),
+                            ctypes.byref(mask))
+            child = ctypes.c_ulong(inside.value)
+        event = struct.pack("@iLiPLLLLiiiiIIi", 4, 0, 1, display.value, target.value, root.value, 0, 0,
+                            at[2].value, at[3].value, at[0].value, at[1].value, 0, 1, 1)
+        x.XSendEvent(display, target, 0, ctypes.c_long(0), ctypes.create_string_buffer(event, 192))
+        sync()
+
+    def take_pointer():
+        events = 1 << 2 | 1 << 3 | 1 << 6  # ButtonPress, ButtonRelease, PointerMotion
+        deadline = time.monotonic() + 2
+        while x.XGrabPointer(display, window, 0, events, 1, 1, none, none, none):
+            if time.monotonic() > deadline:
+                check("mouse: the bar gets the pointer", False)
+                break
+            time.sleep(0.02)
+
+    def open_bar():
+        bar.pause()
+        x.XGetInputFocus(display, ctypes.byref(focus), ctypes.byref(revert))
+        x.XSetInputFocus(display, window, 1, none)
+        take_pointer()
+        time.sleep(0.05)
+
+    def close_bar():
+        x.XUngrabPointer(display, none)
+        x.XSetInputFocus(display, focus, revert, none)
+        sync()
+        time.sleep(0.05)
+        bar.pause(0)
+        time.sleep(SETTLE)
+
+    def seen(start):
+        return [f"{api} {state}" for _, api, state in program.since(start, ["mouse", "click", "down"])]
+
+    xtst.XTestFakeMotionEvent(display, -1, 200, 200, none)
+    sync()
+    time.sleep(SETTLE)
+    button(1)
+    button(0)  # the first click only gives the window the focus
+    click = {"mouse 1", "click 1", "down 1", "mouse 2", "click 0", "down 0"}
+
+    start = time.monotonic()
+    button(1)
+    button(0)
+    move(5)
+    time.sleep(SETTLE)
+    check("mouse: a click and a movement arrive", {*click, "mouse move"} <= set(seen(start)), str(seen(start)))
+
+    # Without a window manager the server gives the game a grab for as long as the button is down, and the bar would
+    # wait for the end of it. So take the pointer first, and pass the press on.
+    take_pointer()
+    xtst.XTestFakeButtonEvent(display, 1, 1, none)
+    send_press()
+    time.sleep(SETTLE)
+    check("mouse: held before the pause", program.state.get("down") == "1", str(program.state))
+    start = time.monotonic()
+    open_bar()
+    button(0)
+    lines = seen(start)
+    check("mouse: what is let go in the bar comes up", {"mouse 2", "click 0", "down 0"} <= set(lines), str(lines))
+    check("mouse: once", all(lines.count(line) == 1 for line in ("mouse 2", "click 0")), str(lines))
+    start = time.monotonic()
+    button(1)
+    button(0)
+    move(5)
+    time.sleep(SETTLE)
+    check("mouse: nothing arrives while paused", not seen(start), str(seen(start)))
+
+    # a heartbeat can be written at any time, also while the driver looks at it
+    bar.beating = False
+    time.sleep(0.25)
+    writer = subprocess.Popen([sys.executable, "-c", """import mmap, struct, sys, time
+with open(sys.argv[1], "r+b") as f:
+    beat = mmap.mmap(f.fileno(), 64)
+while True:
+    beat[16:24] = struct.pack("<Q", time.clock_gettime_ns(time.CLOCK_MONOTONIC))
+""", bar.path])
+    time.sleep(0.2)
+    start = time.monotonic()
+    count = 0
+    while time.monotonic() - start < 4:
+        move(1 if count % 2 else -1)
+        count += 1
+        time.sleep(0.0005)
+    writer.kill()
+    writer.wait()
+    bar.beating = True
+    time.sleep(SETTLE)
+    lines = seen(start)
+    check(f"mouse: nor with a heartbeat at every moment ({count} moves)", not lines, f"{len(lines)} lines")
+    close_bar()
+
+    start = time.monotonic()
+    move(5)
+    button(1)
+    button(0)
+    check("mouse: works after the bar", {*click, "mouse move"} <= set(seen(start)), str(seen(start)))
+
+
 def winedevice_pids():
     found = []
     for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -511,6 +680,7 @@ def main():
         print("at rest:", *(f"\n     {api}: {state}" for api, state in bus.rest.items()))
         (stick_scenario if bus.is_stick else scenario)(bus, bar)
         keyboard(bus.program, bar)
+        mouse(bus.program, bar)
     bus.pad.unplug()
     session.stop_wine()
     session.x.terminate()

@@ -42,12 +42,13 @@ class UinputPad:
     """An Xbox 360 pad, or with vendor 28de:11ff the virtual pad of Steam Input."""
 
     ABS = ABS
+    BTN = BTN
 
     def __init__(self, vendor, product, name):
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, 0x40045564, EV_KEY)
         fcntl.ioctl(self.fd, 0x40045564, EV_ABS)
-        for code in BTN.values():
+        for code in self.BTN.values():
             fcntl.ioctl(self.fd, 0x40045565, code)
         for code, low, high in self.ABS.values():
             fcntl.ioctl(self.fd, 0x40045567, code)
@@ -61,7 +62,7 @@ class UinputPad:
     def set(self, **state):
         data = b""
         for name, value in state.items():
-            kind, code = (EV_KEY, BTN[name]) if name in BTN else (EV_ABS, self.ABS[name][0])
+            kind, code = (EV_KEY, self.BTN[name]) if name in self.BTN else (EV_ABS, self.ABS[name][0])
             if name in ("lt", "rt"):
                 value = int(value * 255)
             elif name == "throttle":
@@ -105,6 +106,17 @@ class Wheel(UinputPad):
         super().set(**state)
 
 
+class Pedals(UinputPad):
+    """Pedals of their own, on X, Y and Z of a device that SDL takes for a plain joystick. At their maximum when released."""
+
+    ABS = dict(gas=(0, 0, 255), brake=(1, 0, 255), clutch=(2, 0, 255))
+    BTN = dict(a=0x120, b=0x121, tr=0x122)  # joystick buttons, or SDL makes a gamepad of it
+
+    def __init__(self, vendor, product, name):
+        super().__init__(vendor, product, name)
+        self.set(gas=0, brake=0, clutch=0)
+
+
 # Report 1: X Y Z RZ sticks and RX RY triggers, unsigned bytes, a hat and 12 buttons.
 HID_DESCRIPTOR = bytes.fromhex(
     "05010905a1018501"
@@ -120,7 +132,7 @@ class UhidPad:
     BUTTONS = dict(a=0, b=1, x=2, y=3, tl=4, tr=5, select=6, start=7, thumbl=8, thumbr=9)
 
     def __init__(self, vendor, product, name):
-        self.state = dict(lx=0, ly=0, rx=0, ry=0, lt=0, rt=0, hat_x=0, hat_y=0, throttle=0, twist=0)
+        self.state = dict(lx=0, ly=0, rx=0, ry=0, lt=0, rt=0, hat_x=0, hat_y=0, throttle=0, twist=0, gas=0, brake=0, clutch=0)
         self.fd = os.open("/dev/uhid", os.O_RDWR | os.O_NONBLOCK)
         uniq = "ferestre-bar-%d" % time.monotonic_ns()
         event = struct.pack("<I128s64s64sHHIIII", 11, name.encode(), b"", uniq.encode(), len(self.DESCRIPTOR),
@@ -145,7 +157,8 @@ class UhidPad:
         stick = lambda v: max(0, min(255, int(128 + v * 127)))
         hats = {(0, 0): 8, (0, -1): 0, (1, -1): 1, (1, 0): 2, (1, 1): 3, (0, 1): 4, (-1, 1): 5, (-1, 0): 6, (-1, -1): 7}
         buttons = sum(1 << bit for name, bit in self.BUTTONS.items() if s.get(name))
-        report = struct.pack("<7BH", 1, *self.axes(s, stick), hats[s["hat_x"], s["hat_y"]] | buttons << 4)
+        axes = self.axes(s, stick)
+        report = struct.pack(f"<{len(axes) + 1}BH", 1, *axes, hats[s["hat_x"], s["hat_y"]] | buttons << 4)
         os.write(self.fd, struct.pack("<IH", 12, len(report)) + report)
 
     def axes(self, s, stick):
@@ -167,9 +180,21 @@ class UhidStick(UhidPad):
         return (stick(s["lx"]), stick(s["ly"]), int(s["throttle"] * 255), stick(s["rx"]), stick(s["ry"]), stick(s["twist"]))
 
 
+class UhidPedals(UhidPad):
+    """Pedals of their own: a joystick with X Y Z, at their maximum when released."""
+
+    DESCRIPTOR = UhidStick.DESCRIPTOR.replace(bytes.fromhex("093009310932093309340935"), bytes.fromhex("093009310932")).replace(
+        bytes.fromhex("75089506"), bytes.fromhex("75089503"))
+
+    def axes(self, s, stick):
+        return tuple(255 - int(s[name] * 255) for name in ("gas", "brake", "clutch"))
+
+
 # Devices with axes that have no rest position
 STICKS = {
     "hidraw-stick": lambda: UhidStick(0x1209, 0x0F01, "Ferestre test HID stick"),
+    "hidraw-pedals": lambda: UhidPedals(0x1209, 0x0F01, "Ferestre test HID pedals"),
+    "sdl-pedals": lambda: Pedals(0x1209, 0x0F02, "Ferestre test pedals"),
     "sdl-stick": lambda: FlightStick(0x044F, 0x0402, "Ferestre test stick"),
     "sdl-wheel": lambda: Wheel(0x046D, 0xC262, "Ferestre test wheel"),
 }

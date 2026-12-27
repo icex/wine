@@ -7,6 +7,9 @@
  *   hidget    HidD_GetInputReport, polled; Wine refuses it for pads that have XInput
  *   hid       ReadFile on the HID device, every report
  *   raw       WM_INPUT, every report
+ *   mouse     WM_INPUT, "move" or the button flags
+ *   click     WM_LBUTTONDOWN and WM_LBUTTONUP
+ *   down      GetAsyncKeyState of the left button, polled
  *   key       WM_KEYDOWN and WM_KEYUP, to check that the keyboard is left alone
  *
  * run.py starts it, see there.
@@ -90,6 +93,13 @@ static void poll_gameinput(void)
                  pad.axes[1], pad.axes[2], pad.axes[3], pad.axes[4], pad.axes[5] );
     }
     report( "gameinput", state, last, FALSE );
+}
+
+static void poll_button(void)
+{
+    static char last[8] = "0";
+
+    report( "down", GetAsyncKeyState( VK_LBUTTON ) & 0x8000 ? "1" : "0", last, FALSE );
 }
 
 static IDirectInputDevice8W *joystick;
@@ -245,13 +255,22 @@ static LRESULT CALLBACK window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         BYTE buffer[2048];
         RAWINPUT *raw = (RAWINPUT *)buffer;
         UINT size = sizeof(buffer);
-        if (GetRawInputData( (HRAWINPUT)lparam, RID_INPUT, raw, &size, sizeof(RAWINPUTHEADER) ) != ~0u &&
-            raw->header.dwType == RIM_TYPEHID)
+        if (GetRawInputData( (HRAWINPUT)lparam, RID_INPUT, raw, &size, sizeof(RAWINPUTHEADER) ) == ~0u)
+            return DefWindowProcW( hwnd, msg, wparam, lparam );
+        if (raw->header.dwType == RIM_TYPEHID)
         {
             hex( state, raw->data.hid.bRawData, raw->data.hid.dwSizeHid * raw->data.hid.dwCount );
             report( "raw", state, last, TRUE );
         }
+        else if (raw->header.dwType == RIM_TYPEMOUSE)
+        {
+            if (raw->data.mouse.usButtonFlags) sprintf( state, "%x", raw->data.mouse.usButtonFlags );
+            else strcpy( state, "move" );
+            report( "mouse", state, last, TRUE );
+        }
     }
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)
+        report( "click", msg == WM_LBUTTONDOWN ? "1" : "0", last, TRUE );
     if (msg == WM_KEYDOWN || msg == WM_KEYUP)
     {
         sprintf( state, "%s %02x", msg == WM_KEYDOWN ? "down" : "up", (UINT)wparam );
@@ -262,7 +281,7 @@ static LRESULT CALLBACK window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 
 int main(void)
 {
-    RAWINPUTDEVICE raw[2];
+    RAWINPUTDEVICE raw[3];
     WNDCLASSW wc = {.lpfnWndProc = window_proc, .lpszClassName = L"padtest", .hInstance = GetModuleHandleW( NULL )};
     HWND hwnd;
     MSG msg;
@@ -275,7 +294,8 @@ int main(void)
 
     raw[0] = (RAWINPUTDEVICE){.usUsagePage = 1, .usUsage = 4, .dwFlags = RIDEV_INPUTSINK, .hwndTarget = hwnd};
     raw[1] = (RAWINPUTDEVICE){.usUsagePage = 1, .usUsage = 5, .dwFlags = RIDEV_INPUTSINK, .hwndTarget = hwnd};
-    RegisterRawInputDevices( raw, 2, sizeof(*raw) );
+    raw[2] = (RAWINPUTDEVICE){.usUsagePage = 1, .usUsage = 2, .dwFlags = RIDEV_INPUTSINK, .hwndTarget = hwnd};
+    RegisterRawInputDevices( raw, 3, sizeof(*raw) );
 
     CloseHandle( CreateThread( NULL, 0, hid_thread, NULL, 0, NULL ) );
     CloseHandle( CreateThread( NULL, 0, hidget_thread, NULL, 0, NULL ) );
@@ -290,6 +310,7 @@ int main(void)
         poll_xinput();
         poll_dinput( hwnd );
         poll_gameinput();
+        poll_button();
         Sleep( 4 );
     }
 }
