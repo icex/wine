@@ -128,10 +128,16 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
     HWND hwnd;
     POINT screen;
     struct wayland_surface *surface;
+    struct wl_surface *focused_bars;
     struct wayland_win_data *data;
 
     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
     if (!(data = wayland_win_data_get(hwnd))) return;
+
+    pthread_mutex_lock(&process_wayland.pointer.mutex);
+    focused_bars = process_wayland.pointer.focused_bars;
+    pthread_mutex_unlock(&process_wayland.pointer.mutex);
+
     if (!(surface = data->wayland_surface))
     {
         wayland_win_data_release(data);
@@ -139,6 +145,14 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
     }
 
     window_rect = &surface->window.rect;
+
+    /* Over the black bars the coordinates are from the edge of the screen. The game gets
+     * the nearest place in its window then. */
+    if (focused_bars && focused_bars == surface->bars.wl_surface)
+    {
+        sx -= wl_fixed_from_int(surface->bars.x);
+        sy -= wl_fixed_from_int(surface->bars.y);
+    }
 
     wayland_surface_coords_to_window(surface,
                                      wl_fixed_to_double(sx),
@@ -185,6 +199,8 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
                                  wl_fixed_t sx, wl_fixed_t sy)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_win_data *win_data;
+    BOOL over_bars = FALSE;
     HWND hwnd;
 
     InterlockedExchange(&process_wayland.input_serial, serial);
@@ -194,10 +210,17 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
      * lifetime of the object, so it's safe to access without locking. */
     hwnd = wl_surface_get_user_data(wl_surface);
 
-    TRACE("hwnd=%p\n", hwnd);
+    if ((win_data = wayland_win_data_get(hwnd)))
+    {
+        over_bars = win_data->wayland_surface && win_data->wayland_surface->bars.wl_surface == wl_surface;
+        wayland_win_data_release(win_data);
+    }
+
+    TRACE("hwnd=%p over_bars=%d\n", hwnd, over_bars);
 
     pthread_mutex_lock(&pointer->mutex);
     pointer->focused_hwnd = hwnd;
+    pointer->focused_bars = over_bars ? wl_surface : NULL;
     pointer->enter_serial = serial;
     pthread_mutex_unlock(&pointer->mutex);
 
@@ -224,6 +247,7 @@ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
 
     pthread_mutex_lock(&pointer->mutex);
     pointer->focused_hwnd = NULL;
+    pointer->focused_bars = NULL;
     pointer->enter_serial = 0;
     pthread_mutex_unlock(&pointer->mutex);
 }
@@ -1042,7 +1066,8 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
 
     TRACE("clip=%s reset=%d\n", wine_dbgstr_rect(clip), reset);
 
-    NtUserGetCursorPos(&cursor_pos);
+    /* raw coordinates, like the window's rectangle */
+    if (!NtUserGetRawCursorPos(&cursor_pos)) return FALSE;
     hwnd = NtUserGetForegroundWindow();
 
     if (!(data = wayland_win_data_get(hwnd))) return FALSE;

@@ -394,6 +394,76 @@ err:
     ERR("Failed to assign subsurface role to wayland surface\n");
 }
 
+static void dummy_buffer_release(void *data, struct wl_buffer *buffer)
+{
+    struct wayland_shm_buffer *shm_buffer = data;
+    TRACE("shm_buffer=%p\n", shm_buffer);
+    wayland_shm_buffer_unref(shm_buffer);
+}
+
+static const struct wl_buffer_listener dummy_buffer_listener =
+{
+    dummy_buffer_release
+};
+
+/**********************************************************************
+ *          wayland_surface_destroy_bars
+ */
+static void wayland_surface_destroy_bars(struct wayland_surface *surface)
+{
+    if (!surface->bars.wl_surface) return;
+
+    TRACE("surface=%p hwnd=%p\n", surface, surface->hwnd);
+
+    pthread_mutex_lock(&process_wayland.pointer.mutex);
+    if (process_wayland.pointer.focused_bars == surface->bars.wl_surface)
+        process_wayland.pointer.focused_bars = NULL;
+    pthread_mutex_unlock(&process_wayland.pointer.mutex);
+
+    if (surface->bars.wp_viewport) wp_viewport_destroy(surface->bars.wp_viewport);
+    if (surface->bars.wl_subsurface) wl_subsurface_destroy(surface->bars.wl_subsurface);
+    wl_surface_destroy(surface->bars.wl_surface);
+    memset(&surface->bars, 0, sizeof(surface->bars));
+}
+
+/**********************************************************************
+ *          wayland_surface_create_bars
+ *
+ * Creates the black surface behind a full-screen window.
+ */
+static BOOL wayland_surface_create_bars(struct wayland_surface *surface)
+{
+    struct wayland_shm_buffer *shm_buffer;
+
+    if (surface->bars.wl_surface) return TRUE;
+
+    TRACE("surface=%p hwnd=%p\n", surface, surface->hwnd);
+
+    if (!(shm_buffer = wayland_shm_buffer_create(1, 1, WL_SHM_FORMAT_XRGB8888))) return FALSE;
+    wl_buffer_add_listener(shm_buffer->wl_buffer, &dummy_buffer_listener, shm_buffer);
+    memset(shm_buffer->map_data, 0, shm_buffer->map_size);
+
+    if (!(surface->bars.wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor)) ||
+        !(surface->bars.wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter,
+                                                                 surface->bars.wl_surface)) ||
+        !(surface->bars.wl_subsurface = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
+                                                                        surface->bars.wl_surface,
+                                                                        surface->wl_surface)))
+    {
+        ERR("Failed to create the surface for black bars\n");
+        wayland_surface_destroy_bars(surface);
+        wayland_shm_buffer_unref(shm_buffer);
+        return FALSE;
+    }
+
+    /* The pointer over the bars belongs to the window, not to the desktop behind it. */
+    wl_surface_set_user_data(surface->bars.wl_surface, surface->hwnd);
+    wl_subsurface_place_below(surface->bars.wl_subsurface, surface->wl_surface);
+    wl_surface_attach(surface->bars.wl_surface, shm_buffer->wl_buffer, 0, 0);
+    wl_surface_damage_buffer(surface->bars.wl_surface, 0, 0, 1, 1);
+    return TRUE;
+}
+
 /**********************************************************************
  *          wayland_surface_clear_role
  *
@@ -406,6 +476,9 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
     TRACE("surface=%p\n", surface);
 
     /* some objects are shared between several roles */
+
+    wayland_surface_destroy_bars(surface);
+    surface->fullscreen_unset = FALSE;
 
     if (surface->wp_fractional_scale_v1)
     {
@@ -586,6 +659,48 @@ static void wayland_surface_get_rect_in_monitor(struct wayland_surface *surface,
 }
 
 /**********************************************************************
+ *          wayland_surface_reconfigure_bars
+ *
+ * Puts a full-screen window that doesn't fill the screen, in an emulated display mode of another
+ * shape, in the middle of it with black around it. Not every compositor does that by itself.
+ */
+static BOOL wayland_surface_reconfigure_bars(struct wayland_surface *surface,
+                                             int width, int height)
+{
+    int full_width = surface->current.width, full_height = surface->current.height, x, y;
+
+    /* one more or less is from rounding */
+    if (!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+        !(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+        width <= 0 || height <= 0 || width > full_width || height > full_height ||
+        (width >= full_width - 1 && height >= full_height - 1) ||
+        !wayland_surface_create_bars(surface))
+    {
+        wayland_surface_destroy_bars(surface);
+        return FALSE;
+    }
+
+    x = (full_width - width) / 2;
+    y = (full_height - height) / 2;
+
+    if (surface->bars.x != x || surface->bars.y != y ||
+        surface->bars.width != full_width || surface->bars.height != full_height)
+    {
+        wl_subsurface_set_position(surface->bars.wl_subsurface, -x, -y);
+        wp_viewport_set_destination(surface->bars.wp_viewport, full_width, full_height);
+        wl_surface_commit(surface->bars.wl_surface);
+        surface->bars.x = x;
+        surface->bars.y = y;
+        surface->bars.width = full_width;
+        surface->bars.height = full_height;
+    }
+
+    TRACE("hwnd=%p geometry=%d,%d+%dx%d\n", surface->hwnd, -x, -y, full_width, full_height);
+    xdg_surface_set_window_geometry(surface->xdg_surface, -x, -y, full_width, full_height);
+    return TRUE;
+}
+
+/**********************************************************************
  *          wayland_surface_reconfigure_geometry
  *
  * Sets the xdg_surface geometry
@@ -594,6 +709,8 @@ static void wayland_surface_reconfigure_geometry(struct wayland_surface *surface
                                                  int width, int height)
 {
     RECT rect;
+
+    if (wayland_surface_reconfigure_bars(surface, width, height)) return;
 
     /* If the window size is bigger than the current state accepts, use the
      * largest visible (from Windows' perspective) subregion of the window. */
@@ -1217,25 +1334,22 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         client->toplevel = toplevel;
     }
 
-    NtUserGetClientRect(hwnd, &client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
-    NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&client_rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+    if (hwnd == toplevel)
+    {
+        /* exact, the DPI of an emulated display mode is a rounded number */
+        client_rect = surface->window.client_rect;
+        OffsetRect(&client_rect, -client_rect.left, -client_rect.top);
+    }
+    else
+    {
+        NtUserGetClientRect(hwnd, &client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+        NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&client_rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+    }
 
     wayland_surface_reconfigure_client(surface, client, &client_rect);
     /* Commit to apply subsurface positioning. */
     wl_surface_commit(surface->wl_surface);
 }
-
-static void dummy_buffer_release(void *data, struct wl_buffer *buffer)
-{
-    struct wayland_shm_buffer *shm_buffer = data;
-    TRACE("shm_buffer=%p\n", shm_buffer);
-    wayland_shm_buffer_unref(shm_buffer);
-}
-
-static const struct wl_buffer_listener dummy_buffer_listener =
-{
-    dummy_buffer_release
-};
 
 /**********************************************************************
  *          wayland_surface_ensure_contents

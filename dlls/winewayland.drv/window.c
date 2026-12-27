@@ -275,6 +275,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
             (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
         {
             xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
+            surface->fullscreen_unset = TRUE;
         }
 
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
@@ -282,10 +283,15 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         {
             xdg_toplevel_set_maximized(surface->xdg_toplevel);
         }
+        /* A game can resize its window just before it changes the display mode: it isn't
+         * fullscreen for a moment then. The current state is still fullscreen when it is again,
+         * but the compositor has been told otherwise. */
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
-           !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+           (!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+            surface->fullscreen_unset))
         {
             xdg_toplevel_set_fullscreen(surface->xdg_toplevel, NULL);
+            surface->fullscreen_unset = FALSE;
         }
     }
     else

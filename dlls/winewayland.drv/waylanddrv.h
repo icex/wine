@@ -110,6 +110,7 @@ struct wayland_pointer
     struct zwp_relative_pointer_v1 *zwp_relative_pointer_v1;
     struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1;
     HWND focused_hwnd;
+    struct wl_surface *focused_bars; /* set if it's over the window's black bars */
     HWND constraint_hwnd;
     BOOL pending_warp;
     uint32_t enter_serial;
@@ -292,6 +293,17 @@ struct wayland_surface
     struct wayland_window_config window;
     int content_width, content_height;
     HCURSOR hcursor;
+    BOOL fullscreen_unset; /* the last request to the compositor was to leave fullscreen */
+
+    /* Black behind a full-screen window that is smaller than the screen. Only valid for a
+     * toplevel. The offset is the window's, from the edge of the screen (surface-local). */
+    struct
+    {
+        struct wl_surface *wl_surface;
+        struct wl_subsurface *wl_subsurface;
+        struct wp_viewport *wp_viewport;
+        int x, y, width, height;
+    } bars;
 };
 
 /**********************************************************************
