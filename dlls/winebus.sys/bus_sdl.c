@@ -151,6 +151,7 @@ struct sdl_device
     int effect_state[256];
     LONG effect_flags;
     int axis_offset;
+    BOOL axes_known;
 };
 
 static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
@@ -822,6 +823,16 @@ static BOOL set_report_from_joystick_event(struct sdl_device *impl, SDL_Event *e
     struct hid_device_state *state = &iface->hid_device_state;
 
     if (impl->sdl_controller) return TRUE; /* use controller events instead */
+
+    /* The kernel has every axis at 0 until the pad first sends something. SDL sends no event for the step from
+     * there to the centre, and with Ferestre's bar pad_filter.c would take the stick for pedals. */
+    if (!impl->axes_known)
+    {
+        impl->axes_known = TRUE;
+        if (getenv("FERESTRE_BAR_DIR"))
+            for (int i = 0; i < state->abs_axis_count; i++)
+                hid_device_set_abs_axis(iface, i, pSDL_JoystickGetAxis(impl->sdl_joystick, impl->axis_offset + i));
+    }
 
     switch (event->type)
     {
