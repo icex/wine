@@ -247,10 +247,10 @@ static BOOL add_caps( struct pad_filter *filter, const struct hid_value_caps *ca
         }
         else if (is_button_page( caps->usage_page ))
         {
-            LONG rest = HID_VALUE_CAPS_IS_ARRAY( caps ) ? caps->null_value : 0;
             struct control *control;
 
-            if (!(control = add_control( filter, CONTROL_BUTTON, caps->report_id, bit, caps->bit_size, 0, 0, rest )))
+            /* also in an array, whatever its logical minimum: hid.dll takes 1 for the first button */
+            if (!(control = add_control( filter, CONTROL_BUTTON, caps->report_id, bit, caps->bit_size, 0, 0, 0 )))
                 return FALSE;
             control->latches = type != PAD_GAMEPAD;
         }
