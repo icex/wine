@@ -49,11 +49,20 @@ C_ASSERT(sizeof(struct bar_input) == 64);
 #define BAR_HEARTBEAT_TIMEOUT 1000000000ull
 #define BAR_POLL_INTERVAL     8000000ull
 
-static BOOL bar_is_paused( const char *path, uint64_t now )
+static uint64_t get_time(void)
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+static BOOL bar_is_paused( const char *path )
 {
     static int fd = -1;
     struct bar_input input;
     struct stat st;
+    uint64_t now;
 
     if (fd != -1 && (fstat( fd, &st ) || !st.st_nlink))
     {
@@ -64,6 +73,9 @@ static BOOL bar_is_paused( const char *path, uint64_t now )
 
     if (pread( fd, &input, sizeof(input), 0 ) != sizeof(input)) return FALSE;
     if (memcmp( input.magic, "FBIN", 4 ) || input.version != 1 || input.paused != 1) return FALSE;
+
+    /* only now, or a heartbeat written meanwhile would be from the future */
+    now = get_time();
     return input.heartbeat <= now && now - input.heartbeat <= BAR_HEARTBEAT_TIMEOUT;
 }
 
@@ -80,21 +92,18 @@ BOOL x11drv_bar_is_open(void)
     static char *path;
     static BOOL paused;
     const char *dir;
-    struct timespec ts;
     uint64_t now;
     BOOL ret;
 
     /* set for the whole process, or not at all */
     if (!(dir = getenv( "FERESTRE_BAR_DIR" )) || dir[0] != '/') return FALSE;
 
-    clock_gettime( CLOCK_MONOTONIC, &ts );
-    now = ts.tv_sec * 1000000000ull + ts.tv_nsec;
-
     pthread_mutex_lock( &bar_mutex );
+    now = get_time();
     if (!path && asprintf( &path, "%s/input", dir ) == -1) path = NULL;
     if (path && (!checked || now - checked >= BAR_POLL_INTERVAL))
     {
-        paused = bar_is_paused( path, now );
+        paused = bar_is_paused( path );
         checked = now;
     }
     ret = paused;
