@@ -519,7 +519,7 @@ struct hid_preparsed_data *parse_descriptor( BYTE *descriptor, unsigned int leng
     {
         size = (*ptr & 0x03);
         if (size == 3) size = 4;
-        if (ptr + size > end)
+        if (ptr + size + 1 > end)
         {
             ERR( "Need %d bytes to read item value\n", size );
             goto done;
@@ -657,7 +657,7 @@ static BYTE **parse_top_level_collections( BYTE *descriptor, unsigned int length
     {
         size = (*ptr & 0x03);
         if (size == 3) size = 4;
-        if (ptr + size > end)
+        if (ptr + size + 1 > end)
         {
             ERR( "Need %d bytes to read item value\n", size );
             break;
