@@ -1371,7 +1371,16 @@ static DWORD WINAPI raw_input_thread( void *arg )
 static BOOL WINAPI start_raw_input( INIT_ONCE *once, void *param, void **ctx )
 {
     HANDLE ready, thread;
+    HMODULE module;
 
+    /* The thread and its window stay until the process ends, so their code has
+     * to stay too when the title frees the library. */
+    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                             (const WCHAR *)raw_input_thread, &module ))
+    {
+        WARN( "could not keep the library for the raw input thread.\n" );
+        return TRUE;
+    }
     if (!(ready = CreateEventW( NULL, TRUE, FALSE, NULL )))
     {
         WARN( "could not start the raw input thread.\n" );
