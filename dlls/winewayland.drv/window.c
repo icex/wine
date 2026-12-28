@@ -710,6 +710,15 @@ void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON ico
             wayland_win_data_release(data);
         }
     }
+
+    /* the bitmaps are copies for the driver */
+    NtGdiDeleteObjectApp(ii->hbmColor);
+    NtGdiDeleteObjectApp(ii->hbmMask);
+    if (icon_small)
+    {
+        NtGdiDeleteObjectApp(ii_small->hbmColor);
+        NtGdiDeleteObjectApp(ii_small->hbmMask);
+    }
 }
 
 /***********************************************************************
