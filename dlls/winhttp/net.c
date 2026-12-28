@@ -700,7 +700,11 @@ DWORD netconn_recv( struct netconn *conn, void *buf, size_t len, int flags, int 
         return ERROR_SUCCESS;
     }
 
-    if ((*recvd = sock_recv( conn->socket, buf, len, flags )) < 0) return WSAGetLastError();
+    if ((*recvd = sock_recv( conn->socket, buf, len, flags )) < 0)
+    {
+        *recvd = 0; /* callers add it to sizes, also after an error */
+        return WSAGetLastError();
+    }
     return ERROR_SUCCESS;
 }
 
