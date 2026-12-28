@@ -606,7 +606,11 @@ static DWORD read_ssl_chunk( struct netconn *conn, void *buf, SIZE_T buf_size, S
             return ERROR_SUCCESS;
 
         case SEC_E_INCOMPLETE_MESSAGE:
-            assert(buf_len < ssl_buf_size);
+            if (buf_len >= ssl_buf_size)
+            {
+                WARN( "record is too long\n" );
+                return SEC_E_INVALID_TOKEN;
+            }
 
             if ((size = sock_recv( conn->socket, conn->ssl_read_buf + buf_len, ssl_buf_size - buf_len, 0 )) < 1)
                 return SEC_E_INCOMPLETE_MESSAGE;
