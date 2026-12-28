@@ -293,12 +293,12 @@ void netconn_release( struct netconn *conn )
     if (InterlockedDecrement( &conn->refs )) return;
     http2_destroy( conn );
     TRACE( "Closing connection %p.\n", conn );
+    free( conn->extra_buf ); /* also when the certificate was refused */
     if (conn->secure)
     {
         free( conn->peek_msg_mem );
         free(conn->ssl_read_buf);
         free(conn->ssl_write_buf);
-        free(conn->extra_buf);
         DeleteSecurityContext(&conn->ssl_ctx);
     }
     if (conn->socket != -1)
