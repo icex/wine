@@ -1125,6 +1125,7 @@ static void link_device( const char *instance, const char *class )
         set_reg_value( subkey, linkedW, REG_DWORD, &linked, sizeof(linked) );
         NtClose( subkey );
     }
+    NtClose( hkey );
 }
 
 static BOOL read_gpu_from_registry( struct gpu *gpu )
