@@ -545,14 +545,17 @@ static DWORD read_ssl_chunk( struct netconn *conn, void *buf, SIZE_T buf_size, S
     unsigned int i;
     SECURITY_STATUS res;
 
-    assert(conn->extra_len < ssl_buf_size);
-
     if(conn->extra_len) {
-        memcpy(conn->ssl_read_buf, conn->extra_buf, conn->extra_len);
-        buf_len = conn->extra_len;
-        conn->extra_len = 0;
-        free(conn->extra_buf);
-        conn->extra_buf = NULL;
+        /* The handshake can leave more behind than one record. The rest stays for the next call. */
+        buf_len = min( conn->extra_len, ssl_buf_size );
+        memcpy(conn->ssl_read_buf, conn->extra_buf, buf_len);
+        if ((conn->extra_len -= buf_len))
+            memmove( conn->extra_buf, conn->extra_buf + buf_len, conn->extra_len );
+        else
+        {
+            free(conn->extra_buf);
+            conn->extra_buf = NULL;
+        }
     }else {
         if ((buf_len = sock_recv( conn->socket, conn->ssl_read_buf + conn->extra_len, ssl_buf_size - conn->extra_len, 0)) < 0)
             return WSAGetLastError();
@@ -636,12 +639,15 @@ static DWORD read_ssl_chunk( struct netconn *conn, void *buf, SIZE_T buf_size, S
 
     for(i = 0; i < ARRAY_SIZE(bufs); i++) {
         if(bufs[i].BufferType == SECBUFFER_EXTRA) {
-            conn->extra_buf = malloc(bufs[i].cbBuffer);
-            if(!conn->extra_buf)
+            char *extra = malloc( bufs[i].cbBuffer + conn->extra_len );
+            if (!extra)
                 return ERROR_OUTOFMEMORY;
 
-            conn->extra_len = bufs[i].cbBuffer;
-            memcpy(conn->extra_buf, bufs[i].pvBuffer, conn->extra_len);
+            memcpy( extra, bufs[i].pvBuffer, bufs[i].cbBuffer );
+            if (conn->extra_len) memcpy( extra + bufs[i].cbBuffer, conn->extra_buf, conn->extra_len );
+            free( conn->extra_buf );
+            conn->extra_buf = extra;
+            conn->extra_len += bufs[i].cbBuffer;
         }
     }
 
