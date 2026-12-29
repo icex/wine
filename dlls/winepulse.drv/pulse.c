@@ -44,6 +44,7 @@
 
 #include "wine/debug.h"
 #include "wine/list.h"
+#include "wine/session_away.h"
 #include "wine/unixlib.h"
 
 #include "initguid.h"
@@ -117,6 +118,11 @@ struct pulse_stream
     struct list packet_filled_head;
     struct list period_entry;
     struct pulse_period *period;
+
+    struct list entry; /* in all_streams */
+    BOOL away;         /* has no working pa_stream, and gets one when the process comes back */
+    pa_stream *next;   /* the one that is being connected */
+    BOOL any_device;   /* the device is gone */
 };
 
 typedef struct _ACPacket
@@ -143,6 +149,19 @@ typedef struct _PhysDevice {
 
 static pa_context *pulse_ctx;
 static pa_mainloop *pulse_ml;
+
+/* Letting go of the sound server, see wine/session_away.h. All of it is protected by pulse_mutex. */
+#define COME_BACK_POLL_MS 20
+#define COME_BACK_TIMEOUT_US (30 * PA_USEC_PER_SEC)
+#define COME_BACK_RETRY_US (PA_USEC_PER_SEC / 2)
+
+static struct session_away session;
+static struct list all_streams = LIST_INIT(all_streams);
+static BOOL pulse_away;        /* not connected, or not completely again */
+static BOOL pulse_coming_back;
+static unsigned int pulse_away_count;
+static pa_usec_t come_back_since, come_back_tried;
+static char *pulse_name;
 
 static struct list g_phys_speakers = LIST_INIT(g_phys_speakers);
 static struct list g_phys_sources = LIST_INIT(g_phys_sources);
@@ -294,6 +313,7 @@ static NTSTATUS pulse_process_attach(void *args)
         zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
     }
 #endif
+    session_away_init(&session);
 
     return STATUS_SUCCESS;
 }
@@ -320,22 +340,6 @@ static void pulse_main_loop_thread_cleanup(void *context)
 
     pulse_ml = NULL;
     pulse_broadcast();
-}
-
-static NTSTATUS pulse_main_loop(void *args)
-{
-    struct main_loop_params *params = args;
-    int ret;
-    pulse_lock();
-    pulse_ml = pa_mainloop_new();
-    pa_mainloop_set_poll_func(pulse_ml, pulse_poll_func, NULL);
-    NtSetEvent(params->event, NULL);
-    pthread_cleanup_push(pulse_main_loop_thread_cleanup, NULL);
-    pa_mainloop_run(pulse_ml, &ret);
-    pthread_cleanup_pop(0);
-    pa_mainloop_free(pulse_ml);
-    pulse_unlock();
-    return STATUS_SUCCESS;
 }
 
 static NTSTATUS pulse_get_endpoint_ids(void *args)
@@ -388,6 +392,7 @@ static void pulse_contextcallback(pa_context *c, void *userdata)
         case PA_CONTEXT_SETTING_NAME:
         case PA_CONTEXT_TERMINATED:
             TRACE("State change to %i\n", pa_context_get_state(c));
+            if (pulse_away) break; /* what was waited for won't happen */
             return;
 
         case PA_CONTEXT_READY:
@@ -441,19 +446,32 @@ static void silence_buffer(pa_sample_format_t format, BYTE *buffer, UINT32 bytes
     memset(buffer, format == PA_SAMPLE_U8 ? 0x80 : 0, bytes);
 }
 
+/* A stream of a server that ended has no sizes, only errors. */
+static BOOL pulse_stream_ready(struct pulse_stream *stream)
+{
+    return !stream->away && pa_stream_get_state(stream->stream) == PA_STREAM_READY;
+}
+
 static BOOL pulse_stream_valid(struct pulse_stream *stream)
 {
-    return pa_stream_get_state(stream->stream) == PA_STREAM_READY;
+    return stream->away || pa_stream_get_state(stream->stream) == PA_STREAM_READY;
 }
 
 static HRESULT pulse_connect(const char *name)
 {
     pa_context_state_t state;
 
+    while (pulse_away && pulse_ml)
+        pulse_cond_wait();
     if (pulse_ctx && PA_CONTEXT_IS_GOOD(pa_context_get_state(pulse_ctx)))
         return S_OK;
     if (pulse_ctx)
         pa_context_unref(pulse_ctx);
+    if (session.dir)
+    {
+        free(pulse_name);
+        pulse_name = strdup(name);
+    }
 
     pulse_ctx = pa_context_new(pa_mainloop_get_api(pulse_ml), name);
     setenv("PULSE_PROP_application.name", name, 1);
@@ -465,8 +483,9 @@ static HRESULT pulse_connect(const char *name)
     pa_context_set_state_callback(pulse_ctx, pulse_contextcallback, NULL);
 
     TRACE("libpulse protocol version: %u. API Version %u\n", pa_context_get_protocol_version(pulse_ctx), PA_API_VERSION);
+    /* If it fails, keep the context: the time events of older streams need one. */
     if (pa_context_connect(pulse_ctx, NULL, 0, NULL) < 0)
-        goto fail;
+        return E_FAIL;
 
     /* Wait for connection */
     while ((state = pa_context_get_state(pulse_ctx)) != PA_CONTEXT_READY &&
@@ -474,17 +493,12 @@ static HRESULT pulse_connect(const char *name)
         pulse_cond_wait();
 
     if (state != PA_CONTEXT_READY)
-        goto fail;
+        return E_FAIL;
 
     TRACE("Connected to server %s with protocol version: %i.\n",
         pa_context_get_server(pulse_ctx),
         pa_context_get_server_protocol_version(pulse_ctx));
     return S_OK;
-
-fail:
-    pa_context_unref(pulse_ctx);
-    pulse_ctx = NULL;
-    return E_FAIL;
 }
 
 static UINT pulse_channel_map_to_channel_mask(const pa_channel_map *map)
@@ -919,6 +933,8 @@ static NTSTATUS pulse_test_connect(void *args)
     char *name = wstr_to_str(params->name);
 
     pulse_lock();
+    while (session_away_asked(&session))
+        usleep(SESSION_AWAY_POLL_MS * 1000);
     pulse_ml = pa_mainloop_new();
 
     pa_mainloop_set_poll_func(pulse_ml, pulse_poll_func, NULL);
@@ -1169,26 +1185,27 @@ static HRESULT pulse_spec_from_waveformat(struct pulse_stream *stream, const WAV
     return S_OK;
 }
 
-static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pulse_name, UINT32 period_bytes)
+static pa_stream *pulse_stream_new(struct pulse_stream *stream, const char *pulse_name, UINT32 period_bytes)
 {
     pa_stream_flags_t flags = PA_STREAM_START_CORKED | PA_STREAM_START_UNMUTED | PA_STREAM_ADJUST_LATENCY;
     int ret;
     char buffer[64];
     static LONG number;
     pa_buffer_attr attr;
+    pa_stream *pa;
 
     ret = InterlockedIncrement(&number);
     sprintf(buffer, "audio stream #%i", ret);
-    stream->stream = pa_stream_new(pulse_ctx, buffer, &stream->ss, &stream->map);
+    pa = pa_stream_new(pulse_ctx, buffer, &stream->ss, &stream->map);
 
-    if (!stream->stream) {
+    if (!pa) {
         WARN("pa_stream_new returned error %i\n", pa_context_errno(pulse_ctx));
-        return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+        return NULL;
     }
 
-    pa_stream_set_state_callback(stream->stream, pulse_stream_state, stream);
-    pa_stream_set_buffer_attr_callback(stream->stream, pulse_attr_update, stream);
-    pa_stream_set_moved_callback(stream->stream, pulse_attr_update, stream);
+    pa_stream_set_state_callback(pa, pulse_stream_state, stream);
+    pa_stream_set_buffer_attr_callback(pa, pulse_attr_update, stream);
+    pa_stream_set_moved_callback(pa, pulse_attr_update, stream);
 
     /* PulseAudio will fill in correct values */
     attr.minreq = attr.fragsize = period_bytes;
@@ -1204,22 +1221,34 @@ static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pul
         pulse_name = NULL;  /* use default */
 
     if (stream->dataflow == eRender)
-        ret = pa_stream_connect_playback(stream->stream, pulse_name, &attr, flags|PA_STREAM_VARIABLE_RATE, NULL, NULL);
+        ret = pa_stream_connect_playback(pa, pulse_name, &attr, flags|PA_STREAM_VARIABLE_RATE, NULL, NULL);
     else
-        ret = pa_stream_connect_record(stream->stream, pulse_name, &attr, flags);
+        ret = pa_stream_connect_record(pa, pulse_name, &attr, flags);
     if (ret < 0) {
         WARN("Returns %i\n", ret);
-        return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+        pa_stream_unref(pa);
+        return NULL;
     }
-    while (pa_stream_get_state(stream->stream) == PA_STREAM_CREATING)
-        pulse_cond_wait();
-    if (pa_stream_get_state(stream->stream) != PA_STREAM_READY)
-        return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    return pa;
+}
 
+static void pulse_stream_connected(struct pulse_stream *stream)
+{
     if (stream->dataflow == eRender) {
         pa_stream_set_underflow_callback(stream->stream, pulse_underflow_callback, stream);
         pa_stream_set_started_callback(stream->stream, pulse_started_callback, stream);
     }
+}
+
+static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pulse_name, UINT32 period_bytes)
+{
+    if (!(stream->stream = pulse_stream_new(stream, pulse_name, period_bytes)))
+        return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    while (pa_stream_get_state(stream->stream) == PA_STREAM_CREATING)
+        pulse_cond_wait();
+    if (pa_stream_get_state(stream->stream) != PA_STREAM_READY)
+        return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    pulse_stream_connected(stream);
     return S_OK;
 }
 
@@ -1250,7 +1279,7 @@ static NTSTATUS pulse_create_stream(void *args)
 {
     struct create_stream_params *params = args;
     struct pulse_stream *stream;
-    unsigned int i, bufsize_bytes;
+    unsigned int i, bufsize_bytes, away_count;
     HRESULT hr;
     char *name;
 
@@ -1263,16 +1292,17 @@ static NTSTATUS pulse_create_stream(void *args)
 
     name = wstr_to_str(params->name);
     params->result = pulse_connect(name);
-    free(name);
 
     if (FAILED(params->result))
     {
+        free(name);
         pulse_unlock();
         return STATUS_SUCCESS;
     }
 
     if (!(stream = calloc(1, sizeof(*stream))))
     {
+        free(name);
         pulse_unlock();
         params->result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
@@ -1301,7 +1331,19 @@ static NTSTATUS pulse_create_stream(void *args)
 
     stream->share = params->share;
     stream->flags = params->flags;
-    hr = pulse_stream_connect(stream, params->device, stream->period_bytes);
+    for (;;) {
+        away_count = pulse_away_count;
+        hr = pulse_stream_connect(stream, params->device, stream->period_bytes);
+        if (SUCCEEDED(hr) || away_count == pulse_away_count)
+            break;
+        /* The connection was let go of meanwhile. */
+        if (stream->stream) {
+            pa_stream_unref(stream->stream);
+            stream->stream = NULL;
+        }
+        if (FAILED(hr = pulse_connect(name)))
+            break;
+    }
     if (SUCCEEDED(hr)) {
         UINT32 unalign;
         const pa_buffer_attr *attr = pa_stream_get_buffer_attr(stream->stream);
@@ -1346,6 +1388,8 @@ static NTSTATUS pulse_create_stream(void *args)
         stream->device = strdup(params->device);
     }
 
+    if (SUCCEEDED(hr))
+        list_add_tail(&all_streams, &stream->entry);
     *params->channel_count = stream->ss.channels;
     *params->stream = (stream_handle)(UINT_PTR)stream;
     TRACE("created stream %p.\n", stream);
@@ -1359,6 +1403,7 @@ exit:
         free(stream->device);
         free(stream);
     }
+    free(name);
 
     pulse_unlock();
     return STATUS_SUCCESS;
@@ -1541,7 +1586,11 @@ static void pulse_write(struct pulse_stream *stream)
     /* write as much data to PA as we can */
     UINT32 to_write;
     BYTE *buf = stream->local_buffer + stream->pa_offs_bytes;
-    UINT32 bytes = pa_stream_writable_size(stream->stream);
+    UINT32 bytes;
+
+    if (!pulse_stream_ready(stream))
+        return;
+    bytes = pa_stream_writable_size(stream->stream);
 
     if (stream->just_underran)
     {
@@ -1592,7 +1641,11 @@ static void pulse_write(struct pulse_stream *stream)
 
 static void pulse_read(struct pulse_stream *stream)
 {
-    size_t bytes = pa_stream_readable_size(stream->stream);
+    size_t bytes;
+
+    if (!pulse_stream_ready(stream))
+        return;
+    bytes = pa_stream_readable_size(stream->stream);
 
     TRACE("Readable total: %zu, fragsize: %u\n", bytes, pa_stream_get_buffer_attr(stream->stream)->fragsize);
 
@@ -1794,7 +1847,9 @@ static void pa_streams_timer_cb(pa_mainloop_api *api, pa_time_event *e, const st
                 stream->timeline_start_period_time = 0;
                 stream->timeline_start_stream_time = 0;
             }
-            if (!stream->update_timing_info_pending && (o = pa_stream_update_timing_info(stream->stream, pulse_update_timing_cb, stream)))
+            if (!pulse_stream_ready(stream))
+                TRACE("no server.\n");
+            else if (!stream->update_timing_info_pending && (o = pa_stream_update_timing_info(stream->stream, pulse_update_timing_cb, stream)))
             {
                 pa_operation_unref(o);
                 stream->update_timing_info_pending = TRUE;
@@ -1915,6 +1970,181 @@ static void pulse_add_stream_to_period(struct pulse_stream *stream)
     TRACE("Created period %p, %s, %lld.\n", period, debugstr_a(period->device), (long long)period->period);
 }
 
+/* Closes the connection to the sound server. The streams go on without it: the periods still pass. */
+static void pulse_let_go(void)
+{
+    struct pulse_stream *stream;
+
+    TRACE("\n");
+    pulse_away = TRUE;
+    pulse_away_count++;
+    LIST_FOR_EACH_ENTRY(stream, &all_streams, struct pulse_stream, entry)
+    {
+        if (stream->next)
+        {
+            pa_stream_unref(stream->next);
+            stream->next = NULL;
+        }
+        if (stream->away || pa_stream_get_state(stream->stream) != PA_STREAM_READY)
+            continue;
+        stream->away = TRUE;
+        stream->attr = *pa_stream_get_buffer_attr(stream->stream);
+        stream->update_timing_info_pending = FALSE;
+        stream->pa_started = FALSE;
+        stream->timeline_start_period_time = stream->timeline_start_stream_time = 0;
+        if (stream->period && stream->period->timer_stream == stream)
+            stream->period->timer_stream = NULL;
+    }
+    /* Keep the context, the time events need one. */
+    if (pulse_ctx)
+        pa_context_disconnect(pulse_ctx);
+    pulse_broadcast();
+}
+
+static void pulse_stream_come_back(struct pulse_stream *stream)
+{
+    pa_operation *o;
+
+    pa_stream_unref(stream->stream);
+    stream->stream = stream->next;
+    stream->next = NULL;
+    stream->away = FALSE;
+    stream->peek_len = stream->peek_ofs = 0;
+    pulse_stream_connected(stream);
+    if (stream->dataflow == eRender)
+    {
+        stream->pa_offs_bytes = stream->lcl_offs_bytes;
+        stream->pa_held_bytes = stream->held_bytes;
+        stream->max_pa_held_bytes = 0;
+        stream->just_underran = FALSE;
+        if (stream->started)
+            pulse_write(stream);
+    }
+    if (stream->started && (o = pa_stream_cork(stream->stream, 0, NULL, NULL)))
+        pa_operation_unref(o);
+}
+
+/* Returns whether it is done. It is called on the main loop, so it can't wait for anything. */
+static BOOL pulse_come_back(void)
+{
+    BOOL give_up, waiting = FALSE, failed = FALSE;
+    pa_usec_t now = pa_rtclock_now();
+    struct pulse_stream *stream;
+    pa_context_state_t state;
+    pa_context *ctx;
+
+    if (!pulse_coming_back)
+    {
+        pulse_coming_back = TRUE;
+        come_back_since = now;
+        come_back_tried = 0;
+    }
+    if (!pulse_ctx)
+        return TRUE;
+    give_up = now - come_back_since > COME_BACK_TIMEOUT_US;
+
+    state = pa_context_get_state(pulse_ctx);
+    if (!give_up && !PA_CONTEXT_IS_GOOD(state))
+    {
+        /* The sound server may still have to start. */
+        if (come_back_tried && now - come_back_tried < COME_BACK_RETRY_US)
+            return FALSE;
+        come_back_tried = now;
+        if (!(ctx = pa_context_new(pa_mainloop_get_api(pulse_ml), pulse_name)))
+            return FALSE;
+        pa_context_unref(pulse_ctx);
+        pulse_ctx = ctx;
+        pa_context_set_state_callback(pulse_ctx, pulse_contextcallback, NULL);
+        pa_context_connect(pulse_ctx, NULL, 0, NULL);
+        return FALSE;
+    }
+    if (!give_up && state != PA_CONTEXT_READY)
+        return FALSE;
+
+    LIST_FOR_EACH_ENTRY(stream, &all_streams, struct pulse_stream, entry)
+    {
+        if (!stream->away)
+            continue;
+        if (!give_up && !stream->next)
+            stream->next = pulse_stream_new(stream, stream->any_device ? "" : stream->device, stream->period_bytes);
+        if (!give_up && stream->next && pa_stream_get_state(stream->next) == PA_STREAM_READY)
+        {
+            pulse_stream_come_back(stream);
+            continue;
+        }
+        if (!give_up && stream->next && pa_stream_get_state(stream->next) == PA_STREAM_CREATING)
+        {
+            waiting = TRUE;
+            continue;
+        }
+        if (stream->next)
+            pa_stream_unref(stream->next);
+        stream->next = NULL;
+        if (!give_up)
+        {
+            stream->any_device = TRUE;
+            failed = TRUE;
+            continue;
+        }
+        /* The game gets AUDCLNT_E_DEVICE_INVALIDATED, as from a server that ended. */
+        ERR("%p: no sound server or device.\n", stream);
+        stream->away = FALSE;
+    }
+    return !waiting && !failed;
+}
+
+static void pulse_session_timer_cb(pa_mainloop_api *api, pa_time_event *e, const struct timeval *tv, void *userdata)
+{
+    struct timeval next;
+
+    if (session_away_asked(&session))
+    {
+        pulse_coming_back = FALSE;
+        if (!pulse_away)
+            pulse_let_go();
+        session_away_answer_once(&session, "sound", "away");
+    }
+    else if (pulse_away && pulse_come_back())
+    {
+        TRACE("done.\n");
+        pulse_away = pulse_coming_back = FALSE;
+        pulse_broadcast();
+    }
+    if (!pulse_away)
+        session_away_answer_once(&session, "sound", "here");
+
+    pa_gettimeofday(&next);
+    pa_timeval_add(&next, (pulse_coming_back ? COME_BACK_POLL_MS : SESSION_AWAY_POLL_MS) * PA_USEC_PER_MSEC);
+    api->time_restart(e, &next);
+}
+
+static void pulse_start_session_timer(void)
+{
+    pa_mainloop_api *api = pa_mainloop_get_api(pulse_ml);
+    struct timeval now;
+
+    pa_gettimeofday(&now);
+    api->time_new(api, &now, pulse_session_timer_cb, NULL);
+}
+
+static NTSTATUS pulse_main_loop(void *args)
+{
+    struct main_loop_params *params = args;
+    int ret;
+    pulse_lock();
+    pulse_ml = pa_mainloop_new();
+    pa_mainloop_set_poll_func(pulse_ml, pulse_poll_func, NULL);
+    if (session.dir)
+        pulse_start_session_timer();
+    NtSetEvent(params->event, NULL);
+    pthread_cleanup_push(pulse_main_loop_thread_cleanup, NULL);
+    pa_mainloop_run(pulse_ml, &ret);
+    pthread_cleanup_pop(0);
+    pa_mainloop_free(pulse_ml);
+    pulse_unlock();
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS pulse_release_stream(void *args)
 {
     struct release_stream_params *params = args;
@@ -1927,6 +2157,12 @@ static NTSTATUS pulse_release_stream(void *args)
     }
 
     pulse_lock();
+    list_remove(&stream->entry);
+    if (stream->next) {
+        pa_stream_set_state_callback(stream->next, NULL, NULL);
+        pa_stream_disconnect(stream->next);
+        pa_stream_unref(stream->next);
+    }
     remove_stream_from_period(stream);
     if (PA_STREAM_IS_GOOD(pa_stream_get_state(stream->stream))) {
         pa_stream_disconnect(stream->stream);
@@ -1952,11 +2188,25 @@ static NTSTATUS pulse_release_stream(void *args)
     return STATUS_SUCCESS;
 }
 
+/* Whether it is so now, or will be when the process comes back. */
+static BOOL pulse_cork(struct pulse_stream *stream, int cork)
+{
+    unsigned int away_count;
+    int success;
+
+    do {
+        away_count = pulse_away_count;
+        success = stream->away;
+        if (!success)
+            wait_pa_operation_complete(pa_stream_cork(stream->stream, cork, pulse_op_cb, &success));
+    } while (!success && away_count != pulse_away_count);
+    return success;
+}
+
 static NTSTATUS pulse_start(void *args)
 {
     struct start_params *params = args;
     struct pulse_stream *stream = handle_get_stream(params->stream);
-    int success;
 
     params->result = S_OK;
     pulse_lock();
@@ -1983,13 +2233,8 @@ static NTSTATUS pulse_start(void *args)
 
     pulse_write(stream);
 
-    if (pa_stream_is_corked(stream->stream))
-    {
-        if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 0, pulse_op_cb, &success)))
-            success = 0;
-        if (!success)
-            params->result = E_FAIL;
-    }
+    if ((stream->away || pa_stream_is_corked(stream->stream)) && !pulse_cork(stream, 0))
+        params->result = E_FAIL;
 
     if (SUCCEEDED(params->result))
     {
@@ -2004,7 +2249,6 @@ static NTSTATUS pulse_stop(void *args)
 {
     struct stop_params *params = args;
     struct pulse_stream *stream = handle_get_stream(params->stream);
-    int success;
 
     pulse_lock();
     if (!pulse_stream_valid(stream))
@@ -2022,13 +2266,8 @@ static NTSTATUS pulse_stop(void *args)
     }
 
     params->result = S_OK;
-    if (stream->dataflow == eRender)
-    {
-        if (!wait_pa_operation_complete(pa_stream_cork(stream->stream, 1, pulse_op_cb, &success)))
-            success = 0;
-        if (!success)
-            params->result = E_FAIL;
-    }
+    if (stream->dataflow == eRender && !pulse_cork(stream, 1))
+        params->result = E_FAIL;
     if (SUCCEEDED(params->result))
     {
         stream->started = FALSE;
@@ -2071,10 +2310,10 @@ static NTSTATUS pulse_reset(void *args)
     {
         /* If there is still data in the render buffer it needs to be removed from the server */
         int success = 0;
-        if (stream->held_bytes)
+        if (stream->held_bytes && !stream->away)
             wait_pa_operation_complete(pa_stream_flush(stream->stream, pulse_op_cb, &success));
 
-        if (success || !stream->held_bytes)
+        if (success || !stream->held_bytes || stream->away)
         {
             stream->clock_lastpos = stream->clock_written = 0;
             stream->pa_offs_bytes = stream->lcl_offs_bytes = 0;
@@ -2516,7 +2755,7 @@ static NTSTATUS pulse_get_latency(void *args)
         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
         return STATUS_SUCCESS;
     }
-    attr = pa_stream_get_buffer_attr(stream->stream);
+    attr = stream->away ? &stream->attr : pa_stream_get_buffer_attr(stream->stream);
     if (stream->dataflow == eRender)
         lat = attr->minreq / pa_frame_size(&stream->ss);
     else
@@ -2683,15 +2922,16 @@ static NTSTATUS pulse_set_sample_rate(void *args)
     new_ss = stream->ss;
     new_ss.rate = params->rate;
 
-    if (!wait_pa_operation_complete(pa_stream_update_sample_rate(stream->stream, params->rate, pulse_op_cb, &success)))
-        success = 0;
+    success = 0;
+    if (!stream->away)
+        wait_pa_operation_complete(pa_stream_update_sample_rate(stream->stream, params->rate, pulse_op_cb, &success));
 
-    if (!success) {
+    if (!success && !stream->away) {
         hr = E_OUTOFMEMORY;
         goto exit;
     }
 
-    if (stream->held_bytes)
+    if (stream->held_bytes && !stream->away)
         wait_pa_operation_complete(pa_stream_flush(stream->stream, pulse_op_cb, &success));
 
     stream->clock_lastpos = stream->clock_written = 0;
