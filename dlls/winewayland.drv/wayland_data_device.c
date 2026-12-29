@@ -503,6 +503,22 @@ static void handle_selection(struct wayland_data_device *data_device,
 {
     char **p;
 
+    /* The owner of the clipboard may not answer any more, and there is another offer afterwards. */
+    if (wayland_let_go_asked())
+    {
+        if (data_offer) wayland_data_offer_destroy(data_offer);
+        data_offer = NULL;
+        goto done;
+    }
+
+    if (!data_offer && data_device->reoffer)
+    {
+        TRACE("empty offer from a new compositor, keeping the clipboard\n");
+        data_device->reoffer_now = TRUE;
+        wayland_data_device_reoffer();
+        goto done;
+    }
+
     if (!data_offer)
     {
         TRACE("empty offer, clearing clipboard\n");
@@ -515,6 +531,7 @@ static void handle_selection(struct wayland_data_device *data_device,
     }
 
     TRACE("updating clipboard from wayland offer\n");
+    data_device->reoffer = FALSE;
 
     /* If this offer contains the special winewayland tag mime-type, it was sent
      * by a winewayland process to notify external wayland clients about a Wine
@@ -742,6 +759,77 @@ void wayland_data_device_init(void)
     }
 }
 
+/**********************************************************************
+ *          wayland_data_device_detach
+ */
+void wayland_data_device_detach(void)
+{
+    struct wayland_data_device *data_device = &process_wayland.data_device;
+
+    pthread_mutex_lock(&data_device->mutex);
+    wayland_data_device_destroy_clipboard_data_offer(data_device);
+    if (process_wayland.zwlr_data_control_manager_v1)
+    {
+        if (data_device->zwlr_data_control_source_v1)
+            zwlr_data_control_source_v1_destroy(data_device->zwlr_data_control_source_v1);
+        if (data_device->zwlr_data_control_device_v1)
+            zwlr_data_control_device_v1_destroy(data_device->zwlr_data_control_device_v1);
+        data_device->zwlr_data_control_source_v1 = NULL;
+        data_device->zwlr_data_control_device_v1 = NULL;
+    }
+    else
+    {
+        if (data_device->wl_data_source) wl_data_source_destroy(data_device->wl_data_source);
+        if (data_device->wl_data_device) wl_data_device_destroy(data_device->wl_data_device);
+        data_device->wl_data_source = NULL;
+        data_device->wl_data_device = NULL;
+    }
+    pthread_mutex_unlock(&data_device->mutex);
+}
+
+static BOOL is_winewayland_clipboard_hwnd(HWND hwnd)
+{
+    static const WCHAR clipboard_classnameW[] = {
+        '_','_','w','i','n','e','w','a','y','l','a','n','d','_',
+        'c','l','i','p','b','o','a','r','d','_','m','a','n','a','g','e','r'};
+    WCHAR buffer[64];
+    UNICODE_STRING name = {.Buffer = buffer, .MaximumLength = sizeof(buffer)};
+
+    if (!NtUserGetClassName(hwnd, FALSE, &name)) return FALSE;
+    return !wcscmp(buffer, clipboard_classnameW);
+}
+
+/**********************************************************************
+ *          wayland_data_device_attach
+ *
+ *  What a program in Wine has put on the clipboard stays there, unless the
+ *  new compositor has something else.
+ */
+void wayland_data_device_attach(void)
+{
+    struct wayland_data_device *data_device = &process_wayland.data_device;
+    HWND owner = NtUserGetClipboardOwner();
+
+    if (!clipboard_hwnd || !process_wayland.seat.wl_seat) return;
+    data_device->reoffer = owner != clipboard_hwnd && !is_winewayland_clipboard_hwnd(owner);
+    data_device->reoffer_now = FALSE;
+    wayland_data_device_init();
+}
+
+/* on the thread that reads the events */
+void wayland_data_device_reoffer(void)
+{
+    struct wayland_data_device *data_device = &process_wayland.data_device;
+
+    if (!data_device->reoffer || !data_device->reoffer_now) return;
+    /* only a program with the focus can offer something with the core protocol */
+    if (!process_wayland.zwlr_data_control_manager_v1 &&
+        (!process_wayland.keyboard.focused_hwnd || !process_wayland.input_serial)) return;
+    /* Until the compositor sends the offer back it may still say that there is nothing. */
+    data_device->reoffer_now = FALSE;
+    NtUserPostMessage(clipboard_hwnd, WM_CLIPBOARDUPDATE, 0, 0);
+}
+
 static void clipboard_update(void)
 {
     struct wayland_data_device *data_device = &process_wayland.data_device;
@@ -852,6 +940,8 @@ static void render_format(UINT clipboard_format)
 
     TRACE("clipboard_format=%u\n", clipboard_format);
 
+    /* another process waits for this one, and may go on without the display */
+    if (!wayland_try_enter()) return;
     pthread_mutex_lock(&data_device->mutex);
     if (process_wayland.zwlr_data_control_manager_v1 &&
         data_device->clipboard_zwlr_data_control_offer_v1)
@@ -872,6 +962,7 @@ static void render_format(UINT clipboard_format)
         import_fd = wayland_data_offer_get_import_fd(data_offer, format->mime_type);
     }
     pthread_mutex_unlock(&data_device->mutex);
+    wayland_leave();
 
     if (import_fd >= 0)
     {
@@ -896,18 +987,6 @@ static void destroy_clipboard(void)
     pthread_mutex_unlock(&data_device->mutex);
 }
 
-static BOOL is_winewayland_clipboard_hwnd(HWND hwnd)
-{
-    static const WCHAR clipboard_classnameW[] = {
-        '_','_','w','i','n','e','w','a','y','l','a','n','d','_',
-        'c','l','i','p','b','o','a','r','d','_','m','a','n','a','g','e','r'};
-    WCHAR buffer[64];
-    UNICODE_STRING name = {.Buffer = buffer, .MaximumLength = sizeof(buffer)};
-
-    if (!NtUserGetClassName(hwnd, FALSE, &name)) return FALSE;
-    return !wcscmp(buffer, clipboard_classnameW);
-}
-
 LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     switch (msg)
@@ -923,19 +1002,26 @@ LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         }
         clipboard_hwnd = hwnd;
         NtUserAddClipboardFormatListener(hwnd);
+        wayland_enter();
         pthread_mutex_lock(&process_wayland.seat.mutex);
         if (process_wayland.seat.wl_seat) wayland_data_device_init();
         pthread_mutex_unlock(&process_wayland.seat.mutex);
+        wayland_leave();
         return TRUE;
     case WM_CLIPBOARDUPDATE:
         if (NtUserGetClipboardOwner() == clipboard_hwnd) break;
+        if (!wayland_try_enter()) break; /* it is offered when there is a compositor again */
         clipboard_update();
+        wayland_leave();
         break;
     case WM_RENDERFORMAT:
         render_format(wparam);
         break;
     case WM_DESTROYCLIPBOARD:
+        /* another process waits for this one, that may have let go of the display already */
+        if (!wayland_try_enter()) break;
         destroy_clipboard();
+        wayland_leave();
         break;
     }
 

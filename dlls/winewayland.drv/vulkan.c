@@ -48,7 +48,12 @@ static VkResult wayland_vulkan_surface_create(HWND hwnd, BOOL raw, const struct 
 
     TRACE("%p %p %p %p\n", hwnd, instance, handle, client);
 
-    if (!(surface = wayland_client_surface_create(hwnd))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    wayland_enter();
+    if (!(surface = wayland_client_surface_create(hwnd)))
+    {
+        wayland_leave();
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     create_info_host.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
     create_info_host.pNext = NULL;
     create_info_host.flags = 0; /* reserved */
@@ -60,11 +65,13 @@ static VkResult wayland_vulkan_surface_create(HWND hwnd, BOOL raw, const struct 
     {
         ERR("Failed to create vulkan wayland surface, res=%d\n", res);
         client_surface_release(&surface->client);
+        wayland_leave();
         return res;
     }
 
     set_client_surface(hwnd, surface);
     *client = &surface->client;
+    wayland_leave();
 
     TRACE("Created surface=0x%s, client=%p\n", wine_dbgstr_longlong(*handle), *client);
     return VK_SUCCESS;
@@ -74,11 +81,15 @@ static VkBool32 wayland_get_physical_device_presentation_support(struct vulkan_p
                                                                  uint32_t index)
 {
     struct vulkan_instance *instance = physical_device->instance;
+    VkBool32 ret;
 
     TRACE("%p %u\n", physical_device, index);
 
-    return instance->p_vkGetPhysicalDeviceWaylandPresentationSupportKHR(physical_device->host.physical_device, index,
-                                                                        process_wayland.wl_display);
+    wayland_enter();
+    ret = instance->p_vkGetPhysicalDeviceWaylandPresentationSupportKHR(physical_device->host.physical_device, index,
+                                                                       process_wayland.wl_display);
+    wayland_leave();
+    return ret;
 }
 
 static void wayland_map_instance_extensions(struct vulkan_instance_extensions *extensions)

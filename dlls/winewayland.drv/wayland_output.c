@@ -103,7 +103,7 @@ static void wayland_output_state_add_mode(struct wayland_output_state *state,
     if (current) state->current_mode = mode;
 }
 
-static void maybe_init_display_devices(void)
+static void init_display_devices(void)
 {
     DWORD desktop_pid = 0;
     HWND desktop_hwnd;
@@ -121,6 +121,12 @@ static void maybe_init_display_devices(void)
     if (GetCurrentProcessId() != desktop_pid) return;
 
     NtUserPostMessage(desktop_hwnd, WM_WAYLAND_INIT_DISPLAY_DEVICES, 0, 0);
+}
+
+static void maybe_init_display_devices(void)
+{
+    /* On a new connection wayland_outputs_attach() finds out if anything changed. */
+    if (!wayland_is_letting_go()) init_display_devices();
 }
 
 static void wayland_output_mode_free_rb(struct rb_entry *entry, void *ctx)
@@ -375,7 +381,8 @@ void wayland_output_destroy(struct wayland_output *output)
     wayland_output_state_deinit(&output->current);
     if (output->zxdg_output_v1)
         zxdg_output_v1_destroy(output->zxdg_output_v1);
-    wl_output_destroy(output->wl_output);
+    if (output->wl_output)
+        wl_output_destroy(output->wl_output);
     free(output);
 
     maybe_init_display_devices();
@@ -393,4 +400,77 @@ void wayland_output_use_xdg_extension(struct wayland_output *output)
                                               output->wl_output);
     zxdg_output_v1_add_listener(output->zxdg_output_v1, &zxdg_output_v1_listener,
                                 output);
+}
+
+/**********************************************************************
+ *          wayland_outputs_detach
+ *
+ *  Lets go of the outputs of the connection. What is known about them stays
+ *  until there are others: a program may ask for the monitors at any time.
+ */
+void wayland_outputs_detach(void)
+{
+    struct wayland_output *output, *next;
+    BOOL have_stale = FALSE;
+
+    wl_list_for_each(output, &process_wayland.output_list, link)
+        have_stale |= output->stale;
+
+    wl_list_for_each_safe(output, next, &process_wayland.output_list, link)
+    {
+        if (output->stale) continue;
+        if (have_stale) /* it was not a whole connection */
+        {
+            wayland_output_destroy(output);
+            continue;
+        }
+        if (output->zxdg_output_v1) zxdg_output_v1_destroy(output->zxdg_output_v1);
+        wl_output_destroy(output->wl_output);
+        output->zxdg_output_v1 = NULL;
+        output->wl_output = NULL;
+        output->stale = TRUE;
+    }
+    next_output_id = 0;
+}
+
+static BOOL wayland_output_is_same(const struct wayland_output *a, const struct wayland_output *b)
+{
+    const struct wayland_output_mode *mode_a = a->current.current_mode, *mode_b = b->current.current_mode;
+
+    return !strcmp(a->current.name, b->current.name) &&
+           a->current.logical_x == b->current.logical_x && a->current.logical_y == b->current.logical_y &&
+           a->current.logical_w == b->current.logical_w && a->current.logical_h == b->current.logical_h &&
+           a->current.modes_count == b->current.modes_count && !mode_a == !mode_b &&
+           (!mode_a || (mode_a->width == mode_b->width && mode_a->height == mode_b->height &&
+                        mode_a->refresh == mode_b->refresh));
+}
+
+/**********************************************************************
+ *          wayland_outputs_attach
+ *
+ *  Puts the outputs of the new connection in the place of those before, and
+ *  tells Wine if they are others.
+ */
+void wayland_outputs_attach(void)
+{
+    struct wayland_output *output, *other, *next;
+    unsigned int count = 0, same = 0;
+    struct wl_list stale;
+
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_init(&stale);
+    wl_list_for_each_safe(output, next, &process_wayland.output_list, link)
+    {
+        count++;
+        if (!output->stale) continue;
+        wl_list_for_each(other, &process_wayland.output_list, link)
+            if (!other->stale && wayland_output_is_same(output, other)) same += 2;
+        wl_list_remove(&output->link);
+        wl_list_insert(&stale, &output->link);
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+
+    wl_list_for_each_safe(output, next, &stale, link) wayland_output_destroy(output);
+    TRACE("%u of %u outputs are as before\n", same, count);
+    if (same != count) init_display_devices();
 }

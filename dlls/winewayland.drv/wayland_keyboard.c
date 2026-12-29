@@ -770,11 +770,12 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
          * directly once it's updated to not explicitly deactivate the old
          * foreground window when both the old and new foreground windows
          * are in the same non-current thread. */
-        if (surface->window.managed)
+        if (surface->window.managed && wayland_focus_is_settled())
             NtUserPostMessage(hwnd, WM_WAYLAND_SET_FOREGROUND, 0, 0);
     }
 
     wayland_win_data_release(data);
+    wayland_data_device_reoffer();
 }
 
 static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
@@ -823,6 +824,7 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
     HWND hwnd;
 
     InterlockedExchange(&process_wayland.input_serial, serial);
+    wayland_data_device_reoffer();
 
     if (!(hwnd = wayland_keyboard_get_focused_hwnd())) return;
 
@@ -951,6 +953,13 @@ void wayland_keyboard_deinit(void)
         rxkb_context_unref(rxkb_context);
         rxkb_context = NULL;
     }
+}
+
+/* as if the keyboard went to another window */
+void wayland_keyboard_release_keys(void)
+{
+    HWND hwnd = wayland_keyboard_get_focused_hwnd();
+    if (hwnd) release_all_keys(hwnd);
 }
 
 /***********************************************************************

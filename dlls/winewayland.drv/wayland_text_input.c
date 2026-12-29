@@ -218,6 +218,17 @@ void wayland_text_input_deinit(void)
     pthread_mutex_unlock(&text_input->mutex);
 };
 
+/* ends a composition that can't go on */
+void wayland_text_input_cancel(void)
+{
+    struct wayland_text_input *text_input = &process_wayland.text_input;
+
+    pthread_mutex_lock(&text_input->mutex);
+    if (text_input->focused_hwnd && text_input->current_preedit.string)
+        post_ime_update(text_input->focused_hwnd, 0, NULL, NULL);
+    pthread_mutex_unlock(&text_input->mutex);
+}
+
 /***********************************************************************
  *      SetIMECompositionRect (WAYLANDDRV.@)
  */

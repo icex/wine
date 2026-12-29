@@ -497,7 +497,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     /* A top-level window entirely covered by its client surface has no window
      * surface, but that client surface is only shown as a subsurface of the
      * window's own, which has to stay. */
-    needs_surface = surface || (is_root && data->client_surface);
+    needs_surface = surface || (is_root && (data->client_surface || data->client_lost));
 
     if (!needs_surface)
     {
@@ -843,6 +843,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
 
         if ((data->client_surface = new_client))
         {
+            data->client_lost = FALSE;
             if (toplevel && NtUserIsWindowVisible(hwnd))
                 wayland_client_surface_attach(new_client, toplevel);
             else
@@ -876,6 +877,8 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
             TRACE("Wayland surface not configured yet, not flushing\n");
         }
     }
+
+    data->restore_contents = data->restored_contents = FALSE;
 
     /* Update the latest window buffer for the wayland surface. Note that we
      * only care whether the buffer contains the latest window contents,
@@ -923,4 +926,196 @@ void ensure_window_surface_contents(HWND hwnd)
     }
 
     wayland_win_data_release(data);
+}
+
+/* the first picture of the last window that was made again */
+static struct wl_callback *shown_callback;
+
+/***********************************************************************
+ *           wayland_windows_unmap
+ *
+ * Takes the windows off the screen, while there still is a compositor to ask.
+ */
+void wayland_windows_unmap(void)
+{
+    struct wayland_win_data *data;
+
+    pthread_mutex_lock(&win_data_mutex);
+    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
+    {
+        if (data->wayland_surface && data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
+            wayland_surface_drop_role(data->wayland_surface);
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
+/***********************************************************************
+ *           wayland_windows_detach
+ *
+ * Lets go of the Wayland objects of all windows. The windows don't notice.
+ */
+void wayland_windows_detach(void)
+{
+    struct wayland_surface *surface;
+    struct wayland_win_data *data;
+
+    pthread_mutex_lock(&win_data_mutex);
+    if (shown_callback) wl_callback_destroy(shown_callback);
+    shown_callback = NULL;
+    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
+    {
+        if (data->client_surface) data->client_lost = TRUE;
+        data->client_surface = NULL;
+        data->restore_contents = data->restored_contents = FALSE;
+        data->parent_hwnd = 0;
+        if (!(surface = data->wayland_surface)) continue;
+        if (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE) data->parent_hwnd = surface->toplevel_hwnd;
+        wayland_surface_disconnect(surface);
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
+static void window_shown(void *data, struct wl_callback *wl_callback, uint32_t time)
+{
+    wl_callback_destroy(wl_callback);
+    shown_callback = NULL;
+}
+
+static const struct wl_callback_listener window_shown_listener = {window_shown};
+
+static BOOL window_is_shown(void)
+{
+    return !shown_callback;
+}
+
+/* returns whether there is something to show on a window of its own */
+static BOOL window_show(HWND hwnd, BOOL on_others)
+{
+    struct wayland_win_data *data, *parent;
+    struct wayland_surface *surface;
+    BOOL ret = FALSE;
+
+    if (!(data = wayland_win_data_get_user(hwnd))) return FALSE;
+    /* its own thread may have been faster */
+    if ((surface = data->wayland_surface) &&
+        surface->role == WAYLAND_SURFACE_ROLE_NONE && !data->parent_hwnd == !on_others)
+    {
+        parent = on_others ? wayland_win_data_get_nolock(data->parent_hwnd) : NULL;
+        surface->reconnecting = TRUE;
+        wayland_win_data_create_wayland_surface(data, parent ? parent->wayland_surface : NULL);
+        surface->reconnecting = FALSE;
+        if (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE)
+        {
+            surface->processing.serial = 1;
+            surface->processing.processed = TRUE;
+            wayland_win_data_restore_contents(data);
+        }
+        else if (surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && data->restore_contents)
+        {
+            if (shown_callback) wl_callback_destroy(shown_callback);
+            if ((shown_callback = wl_surface_frame(surface->wl_surface)))
+                wl_callback_add_listener(shown_callback, &window_shown_listener, NULL);
+            ret = TRUE;
+        }
+    }
+    wayland_win_data_release_user(data);
+    return ret;
+}
+
+/***********************************************************************
+ *           wayland_windows_attach
+ *
+ * Makes the Wayland surfaces of all windows again.
+ */
+void wayland_windows_attach(void)
+{
+    struct wayland_win_data *data;
+
+    pthread_mutex_lock(&win_data_mutex);
+    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
+    {
+        if (data->window_contents) wayland_shm_buffer_reconnect(&data->window_contents);
+        data->restore_contents = data->window_contents != NULL;
+        if (data->wayland_surface && !wayland_surface_reconnect(data->wayland_surface))
+            ERR("Failed to make the surface of %p again\n", data->hwnd);
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
+/***********************************************************************
+ *           wayland_windows_show
+ *
+ * Shows the windows that were made again, as they were before.
+ */
+void wayland_windows_show(void)
+{
+    HWND *list = build_hwnd_list(), foreground = NtUserGetForegroundWindow();
+    struct wayland_win_data *data;
+    BOOL on_others, wait = FALSE;
+    UINT i, count = 0;
+
+    while (list && list[count] != HWND_BOTTOM) count++;
+    /* it can be below others for Wine, that doesn't know when the user raises a window */
+    for (i = 0; i < count && list[i] != foreground; i++) {}
+    if (i < count)
+    {
+        memmove(list + 1, list, i * sizeof(*list));
+        list[0] = foreground;
+    }
+
+    /* First those that others lie on, and each time the lowest first: compositors put new windows
+     * on top, and most give them the focus. Not two at once, Mutter would turn them round. */
+    for (on_others = FALSE; on_others <= TRUE; on_others++)
+    {
+        for (i = count; i > 0; i--)
+        {
+            if (wait) wayland_wait_for(window_is_shown, 250);
+            wait = window_show(list[i - 1], on_others);
+        }
+    }
+
+    /* what was drawn in the meantime; the message makes a thread that waits show it */
+    for (i = 0; i < count; i++)
+    {
+        if (!(data = wayland_win_data_get(list[i]))) continue;
+        wayland_win_data_release(data);
+        NtUserExposeWindowSurface(list[i], 0, NULL, 0);
+        NtUserPostMessage(list[i], WM_WAYLAND_CONFIGURE, 0, 0);
+    }
+    free(list);
+    wl_display_flush(process_wayland.wl_display);
+}
+
+/***********************************************************************
+ *           wayland_win_data_restore_contents
+ *
+ * Shows what the window had before the connection was made again, as programs
+ * only draw when something changes.
+ */
+void wayland_win_data_restore_contents(struct wayland_win_data *data)
+{
+    struct wayland_surface *surface = data->wayland_surface;
+    struct wayland_shm_buffer *contents = data->window_contents;
+    int width, height;
+    HRGN damage;
+
+    if (!surface || !contents || (!data->restore_contents && !data->restored_contents)) return;
+
+    /* it draws by itself if the size changes */
+    if (surface->requested.serial && surface->requested.state)
+    {
+        wayland_surface_coords_from_window(surface, surface->window.rect.right - surface->window.rect.left,
+                                           surface->window.rect.bottom - surface->window.rect.top, &width, &height);
+        if (abs(width - surface->requested.width) > 1 || abs(height - surface->requested.height) > 1) return;
+    }
+
+    if (!wayland_surface_reconfigure(surface)) return;
+    if (data->restore_contents && (damage = NtGdiCreateRectRgn(0, 0, contents->width, contents->height)))
+    {
+        wayland_surface_attach_shm(surface, contents, damage);
+        NtGdiDeleteObjectApp(damage);
+        data->restore_contents = FALSE;
+        data->restored_contents = TRUE;
+    }
+    wl_surface_commit(surface->wl_surface);
 }

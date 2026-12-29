@@ -229,6 +229,8 @@ USER_DRIVER_FUNCS = {
     "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
     "vkGetPhysicalDeviceSurfaceFormats2KHR",
     "vkGetPhysicalDeviceSurfaceFormatsKHR",
+    "vkGetPhysicalDeviceSurfacePresentModesKHR",
+    "vkGetPhysicalDeviceSurfaceSupportKHR",
     "vkGetPhysicalDeviceWin32PresentationSupportKHR",
     "vkGetSemaphoreWin32HandleKHR",
     "vkGetSwapchainImagesKHR",
@@ -242,6 +244,8 @@ USER_DRIVER_FUNCS = {
     "vkQueueSubmit2KHR",
     "vkUnmapMemory",
     "vkUnmapMemory2KHR",
+    "vkWaitForPresent2KHR",
+    "vkWaitForPresentKHR",
 }
 
 # functions for which the unix thunk is manually implemented

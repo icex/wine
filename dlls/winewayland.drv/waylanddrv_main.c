@@ -33,27 +33,101 @@
 
 char *process_name = NULL;
 
+/* these use objects of the connection, see wayland_enter() */
+
+static BOOL waylanddrv_ClipCursor(const RECT *clip, BOOL reset)
+{
+    BOOL ret;
+    wayland_enter();
+    ret = WAYLAND_ClipCursor(clip, reset);
+    wayland_leave();
+    return ret;
+}
+
+static void waylanddrv_DestroyWindow(HWND hwnd)
+{
+    wayland_enter();
+    WAYLAND_DestroyWindow(hwnd);
+    wayland_leave();
+}
+
+static BOOL waylanddrv_SetIMECompositionRect(HWND hwnd, RECT rect)
+{
+    BOOL ret;
+    wayland_enter();
+    ret = WAYLAND_SetIMECompositionRect(hwnd, rect);
+    wayland_leave();
+    return ret;
+}
+
+static void waylanddrv_SetCursor(HWND hwnd, HCURSOR hcursor)
+{
+    wayland_enter();
+    WAYLAND_SetCursor(hwnd, hcursor);
+    wayland_leave();
+}
+
+static void waylanddrv_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small)
+{
+    wayland_enter();
+    WAYLAND_SetWindowIcons(hwnd, icon, ii, icon_small, ii_small);
+    wayland_leave();
+}
+
+static void waylanddrv_SetWindowText(HWND hwnd, LPCWSTR text)
+{
+    wayland_enter();
+    WAYLAND_SetWindowText(hwnd, text);
+    wayland_leave();
+}
+
+static LRESULT waylanddrv_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT *pos)
+{
+    LRESULT ret;
+    wayland_enter();
+    ret = WAYLAND_SysCommand(hwnd, wparam, lparam, pos);
+    wayland_leave();
+    return ret;
+}
+
+static void waylanddrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                                        const struct window_rects *new_rects, struct window_surface *surface)
+{
+    wayland_enter();
+    WAYLAND_WindowPosChanged(hwnd, insert_after, owner_hint, swp_flags, new_rects, surface);
+    wayland_leave();
+}
+
+static BOOL waylanddrv_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface)
+{
+    BOOL ret;
+    wayland_enter();
+    ret = WAYLAND_CreateWindowSurface(hwnd, layered, surface_rect, surface);
+    wayland_leave();
+    return ret;
+}
+
 static const struct user_driver_funcs waylanddrv_funcs =
 {
     .pClipboardWindowProc = WAYLAND_ClipboardWindowProc,
-    .pClipCursor = WAYLAND_ClipCursor,
+    .pClipCursor = waylanddrv_ClipCursor,
     .pDesktopWindowProc = WAYLAND_DesktopWindowProc,
-    .pDestroyWindow = WAYLAND_DestroyWindow,
-    .pSetIMECompositionRect = WAYLAND_SetIMECompositionRect,
+    .pDestroyWindow = waylanddrv_DestroyWindow,
+    .pSetIMECompositionRect = waylanddrv_SetIMECompositionRect,
     .pKbdLayerDescriptor = WAYLAND_KbdLayerDescriptor,
     .pReleaseKbdTables = WAYLAND_ReleaseKbdTables,
-    .pSetCursor = WAYLAND_SetCursor,
+    .pSetCursor = waylanddrv_SetCursor,
     .pSetCursorPos = WAYLAND_SetCursorPos,
     .pSetLayeredWindowAttributes = WAYLAND_SetLayeredWindowAttributes,
-    .pSetWindowIcons = WAYLAND_SetWindowIcons,
+    .pSetWindowIcons = waylanddrv_SetWindowIcons,
     .pSetWindowStyle = WAYLAND_SetWindowStyle,
-    .pSetWindowText = WAYLAND_SetWindowText,
-    .pSysCommand = WAYLAND_SysCommand,
+    .pSetWindowText = waylanddrv_SetWindowText,
+    .pSysCommand = waylanddrv_SysCommand,
     .pUpdateDisplayDevices = WAYLAND_UpdateDisplayDevices,
     .pWindowMessage = WAYLAND_WindowMessage,
-    .pWindowPosChanged = WAYLAND_WindowPosChanged,
+    .pWindowPosChanged = waylanddrv_WindowPosChanged,
     .pWindowPosChanging = WAYLAND_WindowPosChanging,
-    .pCreateWindowSurface = WAYLAND_CreateWindowSurface,
+    .pCreateWindowSurface = waylanddrv_CreateWindowSurface,
     .pVulkanInit = WAYLAND_VulkanInit,
     .pOpenGLInit = WAYLAND_OpenGLInit,
 };
@@ -93,6 +167,7 @@ static NTSTATUS waylanddrv_unix_init(void *arg)
     __wine_set_user_driver(&waylanddrv_funcs, WINE_GDI_DRIVER_VERSION);
 
     wayland_init_process_name();
+    wayland_let_go_init();
 
     if (!wayland_process_init()) goto err;
 
@@ -105,6 +180,8 @@ err:
 
 static NTSTATUS waylanddrv_unix_read_events(void *arg)
 {
+    if (wayland_can_let_go) return wayland_read_events_and_requests();
+
     while (wl_display_dispatch_queue(process_wayland.wl_display,
                                      process_wayland.wl_event_queue) != -1)
         continue;

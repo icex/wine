@@ -272,6 +272,7 @@ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manage
     DWORD state_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE;
     struct wl_array output_info_array;
     struct output_info *output_info;
+    BOOL stale = FALSE;
 
     TRACE("\n");
 
@@ -279,9 +280,12 @@ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manage
 
     pthread_mutex_lock(&process_wayland.output_mutex);
 
+    /* without a connection, or while a new one is made, those of the one before */
+    wl_list_for_each(output, &process_wayland.output_list, link) stale |= output->stale;
+
     wl_list_for_each(output, &process_wayland.output_list, link)
     {
-        if (!output->current.current_mode) continue;
+        if (!output->current.current_mode || output->stale != stale) continue;
         output_info = wl_array_add(&output_info_array, sizeof(*output_info));
         if (output_info) output_info->output = &output->current;
         else ERR("Failed to allocate space for output_info\n");

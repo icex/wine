@@ -53,6 +53,7 @@
 #include "wine/list.h"
 #include "wine/vulkan.h"
 #include "wine/vulkan_driver.h"
+#include "wine/session_away.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
 WINE_DECLARE_DEBUG_CHANNEL(synchronous);
@@ -721,6 +722,7 @@ static NTSTATUS x11drv_init( void *arg )
     WCHAR buffer[MAX_PATH];
     char path[MAX_PATH];
     UNICODE_STRING str;
+    struct session_away session = {0};
 
     RtlInitUnicodeString( &str, buffer );
     InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE | OBJ_OPENIF, 0, NULL );
@@ -787,6 +789,9 @@ static NTSTATUS x11drv_init( void *arg )
 
     init_icm_profile();
     init_user_driver();
+
+    /* nothing here can be made again on another X server, only winewayland.drv does that */
+    if (session_away_init( &session )) session_away_answer( &session, "display", "cannot" );
 
     {
         RECT rect = NtUserGetVirtualScreenRect( MDT_DEFAULT );

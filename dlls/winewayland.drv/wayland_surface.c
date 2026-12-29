@@ -59,6 +59,7 @@ static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_
         surface->pending.serial = serial;
         surface->requested = surface->pending;
         memset(&surface->pending, 0, sizeof(surface->pending));
+        wayland_win_data_restore_contents(data);
     }
 
     wayland_win_data_release(data);
@@ -169,6 +170,7 @@ void wp_fractional_scale_handle_scale(void* user_data,
         surface->processing.serial = 1;
         surface->processing.processed = TRUE;
     }
+    wayland_win_data_restore_contents(data);
 
     wayland_win_data_release_user(data);
     NtUserExposeWindowSurface(hwnd, 0, NULL, 0);
@@ -339,7 +341,13 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
 
     wayland_surface_assign_icon(surface);
 
-    wayland_surface_init_fractional_scale(surface, 1.0);
+    wayland_surface_init_fractional_scale(surface, surface->reconnecting ? surface->window.scale : 1.0);
+
+    /* before the first configure, that would tell the window to be something else */
+    if (surface->reconnecting && (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+        xdg_toplevel_set_maximized(surface->xdg_toplevel);
+    if (surface->reconnecting && (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+        xdg_toplevel_set_fullscreen(surface->xdg_toplevel, NULL);
 
     wl_surface_commit(surface->wl_surface);
     wl_display_flush(process_wayland.wl_display);
@@ -398,6 +406,7 @@ static void dummy_buffer_release(void *data, struct wl_buffer *buffer)
 {
     struct wayland_shm_buffer *shm_buffer = data;
     TRACE("shm_buffer=%p\n", shm_buffer);
+    shm_buffer->busy = FALSE;
     wayland_shm_buffer_unref(shm_buffer);
 }
 
@@ -476,6 +485,7 @@ static BOOL wayland_surface_create_bars(struct wayland_surface *surface)
         wl_region_destroy(input_region);
     }
     wl_subsurface_place_below(surface->bars.wl_subsurface, surface->wl_surface);
+    shm_buffer->busy = TRUE;
     wl_surface_attach(surface->bars.wl_surface, shm_buffer->wl_buffer, 0, 0);
     wl_surface_damage_buffer(surface->bars.wl_surface, 0, 0, 1, 1);
     return TRUE;
@@ -556,6 +566,50 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
     surface->content_height = 0;
 
     wl_display_flush(process_wayland.wl_display);
+}
+
+/**********************************************************************
+ *          wayland_surface_drop_role
+ *
+ * Clears the role, but not what is known about the window.
+ */
+void wayland_surface_drop_role(struct wayland_surface *surface)
+{
+    struct wayland_window_config window = surface->window;
+
+    wayland_surface_clear_role(surface);
+    surface->role = WAYLAND_SURFACE_ROLE_NONE;
+    surface->window = window;
+}
+
+/**********************************************************************
+ *          wayland_surface_disconnect
+ *
+ * Destroys the Wayland objects of a surface, but not what is known about it.
+ */
+void wayland_surface_disconnect(struct wayland_surface *surface)
+{
+    wayland_surface_drop_role(surface);
+    wp_viewport_destroy(surface->wp_viewport);
+    surface->wp_viewport = NULL;
+    wl_surface_destroy(surface->wl_surface);
+    surface->wl_surface = NULL;
+}
+
+/**********************************************************************
+ *          wayland_surface_reconnect
+ *
+ * Makes the Wayland objects again, on a new connection, except for the role.
+ */
+BOOL wayland_surface_reconnect(struct wayland_surface *surface)
+{
+    if (!(surface->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor))) return FALSE;
+    wl_surface_set_user_data(surface->wl_surface, surface->hwnd);
+    if (!(surface->wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter, surface->wl_surface)))
+        return FALSE;
+    if (surface->big_icon_buffer) wayland_shm_buffer_reconnect(&surface->big_icon_buffer);
+    if (surface->small_icon_buffer) wayland_shm_buffer_reconnect(&surface->small_icon_buffer);
+    return TRUE;
 }
 
 /**********************************************************************
@@ -955,6 +1009,9 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
     return TRUE;
 }
 
+static struct wl_list shm_buffers = {&shm_buffers, &shm_buffers};
+static pthread_mutex_t shm_buffers_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 /**********************************************************************
  *          wayland_shm_buffer_ref
  *
@@ -975,6 +1032,10 @@ void wayland_shm_buffer_unref(struct wayland_shm_buffer *shm_buffer)
     if (InterlockedDecrement(&shm_buffer->ref) > 0) return;
 
     TRACE("destroying %p map=%p\n", shm_buffer, shm_buffer->map_data);
+
+    pthread_mutex_lock(&shm_buffers_mutex);
+    wl_list_remove(&shm_buffer->all_link);
+    pthread_mutex_unlock(&shm_buffers_mutex);
 
     if (shm_buffer->wl_buffer)
         wl_buffer_destroy(shm_buffer->wl_buffer);
@@ -1019,6 +1080,10 @@ struct wayland_shm_buffer *wayland_shm_buffer_create(int width, int height,
     }
 
     TRACE("%p %dx%d format=%d size=%d\n", shm_buffer, width, height, format, size);
+
+    pthread_mutex_lock(&shm_buffers_mutex);
+    wl_list_insert(&shm_buffers, &shm_buffer->all_link);
+    pthread_mutex_unlock(&shm_buffers_mutex);
 
     shm_buffer->ref = 1;
     shm_buffer->width = width;
@@ -1087,6 +1152,60 @@ err:
     if (handle) NtClose(handle);
     if (shm_buffer) wayland_shm_buffer_unref(shm_buffer);
     return NULL;
+}
+
+/**********************************************************************
+ *          wayland_shm_buffers_detach
+ *
+ * Destroys the Wayland objects of all buffers. Their contents stay as long
+ * as something in the driver has a reference.
+ */
+void wayland_shm_buffers_detach(void)
+{
+    struct wayland_shm_buffer *shm_buffer, *next;
+    struct wl_list busy;
+
+    wl_list_init(&busy);
+    pthread_mutex_lock(&shm_buffers_mutex);
+    wl_list_for_each_safe(shm_buffer, next, &shm_buffers, all_link)
+    {
+        if (shm_buffer->wl_buffer) wl_buffer_destroy(shm_buffer->wl_buffer);
+        shm_buffer->wl_buffer = NULL;
+        if (!shm_buffer->busy) continue;
+        wl_list_remove(&shm_buffer->all_link);
+        wl_list_insert(&busy, &shm_buffer->all_link);
+    }
+    pthread_mutex_unlock(&shm_buffers_mutex);
+
+    /* the compositor won't release them any more */
+    while (!wl_list_empty(&busy))
+    {
+        shm_buffer = wl_container_of(busy.next, shm_buffer, all_link);
+        pthread_mutex_lock(&shm_buffers_mutex);
+        wl_list_remove(&shm_buffer->all_link);
+        wl_list_insert(&shm_buffers, &shm_buffer->all_link);
+        pthread_mutex_unlock(&shm_buffers_mutex);
+        shm_buffer->busy = FALSE;
+        wayland_shm_buffer_unref(shm_buffer);
+    }
+}
+
+/**********************************************************************
+ *          wayland_shm_buffer_reconnect
+ *
+ * Replaces a buffer from before with one the new compositor knows.
+ */
+void wayland_shm_buffer_reconnect(struct wayland_shm_buffer **shm_buffer)
+{
+    struct wayland_shm_buffer *old = *shm_buffer;
+
+    if ((*shm_buffer = wayland_shm_buffer_create(old->width, old->height, old->format)))
+    {
+        wl_buffer_add_listener((*shm_buffer)->wl_buffer, &dummy_buffer_listener, *shm_buffer);
+        memcpy((*shm_buffer)->map_data, old->map_data, old->map_size);
+        NtGdiSetRectRgn((*shm_buffer)->damage_region, 0, 0, 0, 0);
+    }
+    wayland_shm_buffer_unref(old);
 }
 
 /***********************************************************************
@@ -1207,6 +1326,9 @@ void wayland_surface_coords_to_window(struct wayland_surface *surface,
     *window_y = round(surface_y * surface->window.scale);
 }
 
+static struct wl_list client_surfaces = {&client_surfaces, &client_surfaces};
+static pthread_mutex_t client_surfaces_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static struct wayland_client_surface *impl_from_client_surface(struct client_surface *client)
 {
     return CONTAINING_RECORD(client, struct wayland_client_surface, client);
@@ -1218,12 +1340,19 @@ static void wayland_client_surface_destroy(struct client_surface *client)
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    wayland_enter();
+    pthread_mutex_lock(&client_surfaces_mutex);
+    wl_list_remove(&surface->link);
+    pthread_mutex_unlock(&client_surfaces_mutex);
+
     if (surface->wp_viewport)
         wp_viewport_destroy(surface->wp_viewport);
     if (surface->wl_subsurface)
         wl_subsurface_destroy(surface->wl_subsurface);
     if (surface->wl_surface)
         wl_surface_destroy(surface->wl_surface);
+    wayland_connection_release(surface->connection);
+    wayland_leave();
 }
 
 static void wayland_client_surface_detach(struct client_surface *client)
@@ -1231,12 +1360,14 @@ static void wayland_client_surface_detach(struct client_surface *client)
     struct wayland_client_surface *surface = impl_from_client_surface(client);
     struct wayland_win_data *data;
 
+    wayland_enter();
     if ((data = wayland_win_data_get(client->hwnd)))
     {
         if (data->client_surface == surface) data->client_surface = NULL;
         wayland_client_surface_attach(surface, NULL);
         wayland_win_data_release(data);
     }
+    wayland_leave();
 }
 
 static void wayland_client_surface_update(struct client_surface *client)
@@ -1245,22 +1376,31 @@ static void wayland_client_surface_update(struct client_surface *client)
     HWND hwnd = client->hwnd, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
     struct wayland_win_data *data;
 
-    if (!(data = wayland_win_data_get_user(hwnd))) return;
+    wayland_enter();
+    if (!client->lost && (data = wayland_win_data_get_user(hwnd)))
+    {
+        if (toplevel && NtUserIsWindowVisible(hwnd))
+            wayland_client_surface_attach(surface, toplevel);
+        else
+            wayland_client_surface_attach(surface, NULL);
 
-    if (toplevel && NtUserIsWindowVisible(hwnd))
-        wayland_client_surface_attach(surface, toplevel);
-    else
-        wayland_client_surface_attach(surface, NULL);
-
-    wayland_win_data_release_user(data);
+        wayland_win_data_release_user(data);
+    }
+    wayland_leave();
 }
 
 static void wayland_client_surface_present(struct client_surface *client, HDC hdc)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
     HWND hwnd = client->hwnd, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
-    ensure_window_surface_contents(toplevel);
-    set_client_surface(hwnd, surface);
+
+    wayland_enter();
+    if (!client->lost)
+    {
+        ensure_window_surface_contents(toplevel);
+        set_client_surface(hwnd, surface);
+    }
+    wayland_leave();
 }
 
 static const struct client_surface_funcs wayland_client_surface_funcs =
@@ -1277,6 +1417,12 @@ struct wayland_client_surface *wayland_client_surface_create(HWND hwnd)
     struct wl_region *empty_region;
 
     if (!(client = client_surface_create(sizeof(*client), &wayland_client_surface_funcs, hwnd))) return NULL;
+
+    client->connection = process_wayland.connection;
+    InterlockedIncrement(&client->connection->ref);
+    pthread_mutex_lock(&client_surfaces_mutex);
+    wl_list_insert(&client_surfaces, &client->link);
+    pthread_mutex_unlock(&client_surfaces_mutex);
 
     client->wl_surface =
         wl_compositor_create_surface(process_wayland.wl_compositor);
@@ -1372,6 +1518,42 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
     wayland_surface_reconfigure_client(surface, client, &client_rect);
     /* Commit to apply subsurface positioning. */
     wl_surface_commit(surface->wl_surface);
+}
+
+/**********************************************************************
+ *          wayland_client_surfaces_set_lost
+ */
+void wayland_client_surfaces_set_lost(void)
+{
+    struct wayland_client_surface *client;
+
+    pthread_mutex_lock(&client_surfaces_mutex);
+    wl_list_for_each(client, &client_surfaces, link) InterlockedExchange(&client->client.lost, TRUE);
+    pthread_mutex_unlock(&client_surfaces_mutex);
+}
+
+/**********************************************************************
+ *          wayland_client_surfaces_detach
+ *
+ * Leaves the lost surfaces to the host's graphics driver, until win32u has
+ * destroyed what it made of them.
+ */
+void wayland_client_surfaces_detach(void)
+{
+    struct wayland_client_surface *client;
+
+    pthread_mutex_lock(&client_surfaces_mutex);
+    wl_list_for_each(client, &client_surfaces, link)
+    {
+        client->client.lost = TRUE;
+        if (client->connection != process_wayland.connection) continue; /* from one before */
+        wayland_client_surface_attach(client, NULL);
+        if (client->wp_viewport) wp_viewport_destroy(client->wp_viewport);
+        client->wp_viewport = NULL;
+        /* our queue is going to be destroyed */
+        if (client->wl_surface) wl_proxy_set_queue((struct wl_proxy *)client->wl_surface, NULL);
+    }
+    pthread_mutex_unlock(&client_surfaces_mutex);
 }
 
 /**********************************************************************

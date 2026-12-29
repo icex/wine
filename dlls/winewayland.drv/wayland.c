@@ -28,7 +28,10 @@
 
 #include "wine/debug.h"
 
+#include <fcntl.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
@@ -111,7 +114,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
 
         /* Add zxdg_output_v1 to existing outputs. */
         wl_list_for_each(output, &process_wayland.output_list, link)
-            wayland_output_use_xdg_extension(output);
+            if (!output->stale) wayland_output_use_xdg_extension(output);
     }
     else if (strcmp(interface, "wl_compositor") == 0)
     {
@@ -217,7 +220,7 @@ static void registry_handle_global_remove(void *data, struct wl_registry *regist
 
     wl_list_for_each_safe(output, tmp, &process_wayland.output_list, link)
     {
-        if (output->global_id == id)
+        if (output->global_id == id && !output->stale)
         {
             TRACE("removing output->name=%s\n", output->current.name);
             wayland_output_destroy(output);
@@ -259,6 +262,14 @@ BOOL wayland_process_init(void)
         return FALSE;
 
     TRACE("wl_display=%p\n", process_wayland.wl_display);
+
+    if (!(process_wayland.connection = calloc(1, sizeof(*process_wayland.connection))))
+    {
+        ERR("Failed to allocate space for the connection\n");
+        return FALSE;
+    }
+    process_wayland.connection->ref = 1;
+    process_wayland.connection->wl_display = process_wayland.wl_display;
 
     if (!(process_wayland.wl_event_queue = wl_display_create_queue(process_wayland.wl_display)))
     {
@@ -344,4 +355,68 @@ BOOL wayland_process_init(void)
     process_wayland.initialized = TRUE;
 
     return TRUE;
+}
+
+void wayland_connection_release(struct wayland_connection *connection)
+{
+    if (InterlockedDecrement(&connection->ref)) return;
+    wl_display_disconnect(connection->wl_display);
+    free(connection);
+}
+
+/**********************************************************************
+ *          wayland_process_deinit
+ *
+ *  Closes the connection, for wayland_process_init to make a new one. What
+ *  belongs to windows must be gone already, and no other thread use anything.
+ */
+void wayland_process_deinit(void)
+{
+    struct wayland_connection *connection = process_wayland.connection;
+    int fd, null_fd;
+
+    process_wayland.initialized = FALSE;
+
+    if (process_wayland.pointer.wl_pointer) wayland_pointer_deinit();
+    wayland_pointer_clear_cursor();
+    if (process_wayland.keyboard.wl_keyboard) wayland_keyboard_deinit();
+    if (process_wayland.text_input.zwp_text_input_v3) wayland_text_input_deinit();
+    wayland_data_device_detach();
+    wayland_outputs_detach();
+    process_wayland.keyboard.focused_hwnd = NULL;
+    process_wayland.input_serial = 0;
+
+#define DESTROY(name, func) if (process_wayland.name) { func(process_wayland.name); process_wayland.name = NULL; }
+    DESTROY(seat.wl_seat, wl_seat_destroy)
+    DESTROY(zxdg_output_manager_v1, zxdg_output_manager_v1_destroy)
+    DESTROY(wp_fractional_scale_manager_v1, wp_fractional_scale_manager_v1_destroy)
+    DESTROY(zwp_pointer_constraints_v1, zwp_pointer_constraints_v1_destroy)
+    DESTROY(zwp_relative_pointer_manager_v1, zwp_relative_pointer_manager_v1_destroy)
+    DESTROY(zwp_text_input_manager_v3, zwp_text_input_manager_v3_destroy)
+    DESTROY(zwlr_data_control_manager_v1, zwlr_data_control_manager_v1_destroy)
+    DESTROY(wl_data_device_manager, wl_data_device_manager_destroy)
+    DESTROY(xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_manager_v1_destroy)
+    DESTROY(wp_cursor_shape_manager_v1, wp_cursor_shape_manager_v1_destroy)
+    DESTROY(wp_viewporter, wp_viewporter_destroy)
+    DESTROY(wl_subcompositor, wl_subcompositor_destroy)
+    DESTROY(xdg_wm_base, xdg_wm_base_destroy)
+    DESTROY(wl_shm, wl_shm_destroy)
+    DESTROY(wl_compositor, wl_compositor_destroy)
+    DESTROY(wl_registry, wl_registry_destroy)
+    DESTROY(wl_event_queue, wl_event_queue_destroy)
+#undef DESTROY
+    process_wayland.seat.global_id = 0;
+
+    if (!connection) return;
+    /* The graphics driver may still have the wl_display, but there must be no socket any more. */
+    fd = wl_display_get_fd(connection->wl_display);
+    shutdown(fd, SHUT_RDWR);
+    if ((null_fd = open("/dev/null", O_RDWR | O_CLOEXEC)) >= 0)
+    {
+        dup3(null_fd, fd, O_CLOEXEC);
+        close(null_fd);
+    }
+    process_wayland.connection = NULL;
+    process_wayland.wl_display = NULL;
+    wayland_connection_release(connection);
 }

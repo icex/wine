@@ -42,9 +42,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
 #include "wine/opengl_driver.h"
 
-static const struct egl_platform *egl;
+static struct egl_platform *egl;
 static const struct opengl_funcs *funcs;
 static const struct opengl_drawable_funcs wayland_drawable_funcs;
+static const struct opengl_driver_funcs *egl_driver_funcs;
+static LONG objects; /* contexts and drawables, they can't be moved to another display */
 
 struct wayland_gl_drawable
 {
@@ -61,6 +63,7 @@ static void wayland_drawable_destroy(struct opengl_drawable *base)
 {
     struct wayland_gl_drawable *gl = impl_from_opengl_drawable(base);
     if (gl->wl_egl_window) wl_egl_window_destroy(gl->wl_egl_window);
+    InterlockedDecrement(&objects);
 }
 
 static EGLConfig egl_config_for_format(int format)
@@ -81,7 +84,7 @@ static void wayland_gl_drawable_sync_size(struct wayland_gl_drawable *gl)
     wl_egl_window_resize(gl->wl_egl_window, client_width, client_height, 0, 0);
 }
 
-static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable)
+static BOOL opengl_surface_create(HWND hwnd, int format, struct opengl_drawable **drawable)
 {
     EGLConfig config = egl_config_for_format(format);
     struct wayland_client_surface *client;
@@ -111,6 +114,7 @@ static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struc
     gl = opengl_drawable_create(sizeof(*gl), &wayland_drawable_funcs, format, &client->client);
     client_surface_release(&client->client);
     if (!gl) return FALSE;
+    InterlockedIncrement(&objects);
     gl->base.buffer_map[0] = GL_BACK_LEFT;
     gl->base.buffer_map[1] = GL_BACK_RIGHT;
     gl->base.buffer_map[GL_FRONT - GL_FRONT_LEFT] = GL_BACK;
@@ -131,10 +135,40 @@ err:
     return FALSE;
 }
 
+static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable)
+{
+    BOOL ret;
+
+    wayland_enter();
+    ret = opengl_surface_create(hwnd, format, drawable);
+    wayland_leave();
+    return ret;
+}
+
+static BOOL wayland_context_create(int format, void *share, const int *attribs, void **context)
+{
+    BOOL ret;
+
+    wayland_enter();
+    if ((ret = egl_driver_funcs->p_context_create(format, share, attribs, context)))
+        InterlockedIncrement(&objects);
+    wayland_leave();
+    return ret;
+}
+
+static BOOL wayland_context_destroy(void *context)
+{
+    BOOL ret = egl_driver_funcs->p_context_destroy(context);
+    InterlockedDecrement(&objects);
+    return ret;
+}
+
 static void wayland_init_egl_platform(struct egl_platform *platform)
 {
     platform->type = EGL_PLATFORM_WAYLAND_KHR;
+    wayland_enter();
     platform->native_display = process_wayland.wl_display;
+    wayland_leave();
     platform->force_pbuffer_formats = TRUE;
     egl = platform;
 }
@@ -184,6 +218,7 @@ static void wayland_pbuffer_destroy(struct opengl_drawable *base)
         wl_egl_window_destroy(gl->window);
     if (gl->surface)
         wl_surface_destroy(gl->surface);
+    InterlockedDecrement(&objects);
 }
 
 static const struct opengl_drawable_funcs wayland_pbuffer_funcs =
@@ -201,6 +236,8 @@ static BOOL wayland_pbuffer_create(HDC hdc, int format, BOOL largest, GLenum tex
           hdc, format, largest, texture_format, texture_target, max_level, *width, *height, surface);
 
     if (!(gl = opengl_drawable_create(sizeof(*gl), &wayland_pbuffer_funcs, format, NULL))) return FALSE;
+    InterlockedIncrement(&objects);
+    wayland_enter();
     /* Wayland EGL doesn't support pixmap or pbuffer, create a dummy window surface to act as the target render surface. */
     if (!(gl->surface = wl_compositor_create_surface(process_wayland.wl_compositor))) goto err;
     if (!(gl->window = wl_egl_window_create(gl->surface, *width, *height))) goto err;
@@ -208,9 +245,11 @@ static BOOL wayland_pbuffer_create(HDC hdc, int format, BOOL largest, GLenum tex
 
     TRACE("Created pbuffer %s with egl_surface %p\n", debugstr_opengl_drawable(&gl->base), gl->base.surface);
     *surface = &gl->base;
+    wayland_leave();
     return TRUE;
 
 err:
+    wayland_leave();
     opengl_drawable_release(&gl->base);
     return FALSE;
 }
@@ -242,6 +281,53 @@ static const struct opengl_drawable_funcs wayland_drawable_funcs =
 };
 
 /**********************************************************************
+ *           wayland_opengl_in_use
+ */
+BOOL wayland_opengl_in_use(void)
+{
+    return InterlockedCompareExchange(&objects, 0, 0) != 0;
+}
+
+/**********************************************************************
+ *           wayland_opengl_detach
+ */
+void wayland_opengl_detach(void)
+{
+    if (egl && egl->display) funcs->p_eglTerminate(egl->display);
+}
+
+/**********************************************************************
+ *           wayland_opengl_attach
+ *
+ *  Nothing was made with it yet, so only the display and its formats are
+ *  replaced. win32u knows the formats by their number.
+ */
+void wayland_opengl_attach(void)
+{
+    EGLint i, major, minor, render, count = 0, usable = 0;
+    EGLConfig *configs = NULL;
+
+    if (!egl || !egl->display) return;
+
+    egl->native_display = process_wayland.wl_display;
+    egl->display = funcs->p_eglGetPlatformDisplay(egl->type, egl->native_display, NULL);
+    if (egl->display && funcs->p_eglInitialize(egl->display, &major, &minor) &&
+        funcs->p_eglGetConfigs(egl->display, NULL, 0, &count) &&
+        (configs = malloc(count * sizeof(*configs))) &&
+        funcs->p_eglGetConfigs(egl->display, configs, count, &count))
+    {
+        for (i = 0; i < count; i++)
+        {
+            funcs->p_eglGetConfigAttrib(egl->display, configs[i], EGL_RENDERABLE_TYPE, &render);
+            if (render & EGL_OPENGL_BIT) configs[usable++] = configs[i];
+        }
+    }
+    if (usable && usable == egl->config_count) memcpy(egl->configs, configs, usable * sizeof(*configs));
+    else if (egl->config_count) ERR("OpenGL has %u formats, not %u as before\n", usable, egl->config_count);
+    free(configs);
+}
+
+/**********************************************************************
  *           WAYLAND_OpenGLInit
  */
 UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs)
@@ -260,8 +346,9 @@ UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, c
     wayland_driver_funcs.p_init_pixel_formats = (*driver_funcs)->p_init_pixel_formats;
     wayland_driver_funcs.p_describe_pixel_format = (*driver_funcs)->p_describe_pixel_format;
     wayland_driver_funcs.p_init_wgl_extensions = (*driver_funcs)->p_init_wgl_extensions;
-    wayland_driver_funcs.p_context_create = (*driver_funcs)->p_context_create;
-    wayland_driver_funcs.p_context_destroy = (*driver_funcs)->p_context_destroy;
+    egl_driver_funcs = *driver_funcs;
+    wayland_driver_funcs.p_context_create = wayland_context_create;
+    wayland_driver_funcs.p_context_destroy = wayland_context_destroy;
     wayland_driver_funcs.p_make_current = (*driver_funcs)->p_make_current;
 
     *driver_funcs = &wayland_driver_funcs;
@@ -269,6 +356,10 @@ UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, c
 }
 
 #else /* No GL */
+
+BOOL wayland_opengl_in_use(void) { return FALSE; }
+void wayland_opengl_detach(void) {}
+void wayland_opengl_attach(void) {}
 
 UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs)
 {

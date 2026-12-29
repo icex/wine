@@ -113,6 +113,7 @@ struct wayland_pointer
     struct wl_surface *focused_bars; /* set if it's over the window's black bars */
     HWND constraint_hwnd;
     BOOL pending_warp;
+    BOOL wait_for_enter; /* on a new connection, no constraint before the pointer is over a window */
     uint32_t enter_serial;
     uint32_t button_serial;
     struct wayland_cursor cursor;
@@ -158,12 +159,24 @@ struct wayland_data_device
             struct wl_data_offer *clipboard_wl_data_offer;
         };
     };
+    /* after a new connection, until the compositor knows about the clipboard of the programs in Wine */
+    BOOL reoffer;
+    BOOL reoffer_now;
     pthread_mutex_t mutex;
+};
+
+/* The connection to the compositor. Client surfaces have a reference: the host's graphics driver
+ * uses the wl_display until the last thing it made on them is gone, even if there is a new one. */
+struct wayland_connection
+{
+    LONG ref;
+    struct wl_display *wl_display;
 };
 
 struct wayland
 {
     BOOL initialized;
+    struct wayland_connection *connection;
     struct wl_display *wl_display;
     struct wl_event_queue *wl_event_queue;
     struct wl_registry *wl_registry;
@@ -219,6 +232,7 @@ struct wayland_output
     unsigned int pending_flags;
     struct wayland_output_state pending;
     struct wayland_output_state current;
+    BOOL stale; /* from the connection before, used until there is a new one */
 };
 
 struct wayland_surface_config
@@ -245,6 +259,8 @@ struct wayland_window_config
 struct wayland_client_surface
 {
     struct client_surface client;
+    struct wl_list link;
+    struct wayland_connection *connection;
     HWND toplevel;
     struct wl_surface *wl_surface;
     struct wl_subsurface *wl_subsurface;
@@ -254,12 +270,13 @@ struct wayland_client_surface
 struct wayland_shm_buffer
 {
     struct wl_list link;
+    struct wl_list all_link;
     struct wl_buffer *wl_buffer;
     int width, height;
     uint32_t format;
     void *map_data;
     size_t map_size;
-    BOOL busy;
+    BOOL busy; /* the compositor has a reference */
     LONG ref;
     HRGN damage_region;
 };
@@ -296,6 +313,7 @@ struct wayland_surface
     int content_width, content_height;
     HCURSOR hcursor;
     BOOL fullscreen_unset; /* the last request to the compositor was to leave fullscreen */
+    BOOL reconnecting; /* being made again as it was, on a new connection */
 
     /* Black behind a full-screen window that is smaller than the screen, or nothing visible if
      * the window is see-through. Only valid for a toplevel. The offset is the window's, from the
@@ -315,6 +333,31 @@ struct wayland_surface
  */
 
 BOOL wayland_process_init(void);
+void wayland_process_deinit(void);
+void wayland_connection_release(struct wayland_connection *connection);
+
+/**********************************************************************
+ *          Letting go of the display when Ferestre asks for it
+ */
+
+extern BOOL wayland_can_let_go;
+void wayland_let_go_init(void);
+void wayland_enter_slow(void);
+void wayland_leave_slow(void);
+BOOL wayland_is_letting_go(void);
+BOOL wayland_let_go_asked(void);
+BOOL wayland_focus_is_settled(void);
+void wayland_wait_for(BOOL (*done)(void), ULONG timeout);
+BOOL wayland_opengl_in_use(void);
+void wayland_opengl_detach(void);
+void wayland_opengl_attach(void);
+NTSTATUS wayland_read_events_and_requests(void);
+
+/* Around everything that uses objects of the connection, on other threads than the one that reads
+ * the events. Waits while there is no connection. Not to be held while a message is sent. */
+BOOL wayland_try_enter(void);
+static inline void wayland_enter(void) { if (wayland_can_let_go) wayland_enter_slow(); }
+static inline void wayland_leave(void) { if (wayland_can_let_go) wayland_leave_slow(); }
 
 /**********************************************************************
  *          Wayland output
@@ -323,6 +366,8 @@ BOOL wayland_process_init(void);
 BOOL wayland_output_create(uint32_t id, uint32_t version);
 void wayland_output_destroy(struct wayland_output *output);
 void wayland_output_use_xdg_extension(struct wayland_output *output);
+void wayland_outputs_detach(void);
+void wayland_outputs_attach(void);
 
 /**********************************************************************
  *          Wayland surface
@@ -334,6 +379,9 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface);
 void wayland_surface_make_subsurface(struct wayland_surface *surface,
                                      struct wayland_surface *parent);
 void wayland_surface_clear_role(struct wayland_surface *surface);
+void wayland_surface_drop_role(struct wayland_surface *surface);
+void wayland_surface_disconnect(struct wayland_surface *surface);
+BOOL wayland_surface_reconnect(struct wayland_surface *surface);
 void wayland_surface_attach_shm(struct wayland_surface *surface,
                                 struct wayland_shm_buffer *shm_buffer,
                                 HRGN surface_damage_region);
@@ -349,6 +397,8 @@ void wayland_surface_coords_to_window(struct wayland_surface *surface,
                                       int *window_x, int *window_y);
 struct wayland_client_surface *wayland_client_surface_create(HWND hwnd);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel);
+void wayland_client_surfaces_set_lost(void);
+void wayland_client_surfaces_detach(void);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
 void wayland_surface_assign_icon(struct wayland_surface *surface);
@@ -369,6 +419,10 @@ struct wayland_shm_buffer *wayland_shm_buffer_from_color_bitmaps(HDC hdc, HBITMA
                                                                  HBITMAP mask);
 void wayland_shm_buffer_ref(struct wayland_shm_buffer *shm_buffer);
 void wayland_shm_buffer_unref(struct wayland_shm_buffer *shm_buffer);
+void wayland_shm_buffers_detach(void);
+void wayland_shm_buffer_reconnect(struct wayland_shm_buffer **shm_buffer);
+void wayland_window_surfaces_detach(void);
+void wayland_window_surfaces_attach(void);
 
 /**********************************************************************
  *          Wayland Window
@@ -391,6 +445,11 @@ struct wayland_win_data
     BOOL is_fullscreen;
     BOOL managed;
     BOOL layered_attribs_set;
+    /* on a new connection */
+    HWND parent_hwnd;       /* the window the subsurface was on */
+    BOOL client_lost;       /* there was a client surface, the graphics driver will make a new one */
+    BOOL restore_contents;  /* window_contents has to be shown once the surface is configured */
+    BOOL restored_contents; /* it is, and nothing new since then */
 };
 
 struct wayland_win_data *wayland_win_data_get(HWND hwnd);
@@ -404,6 +463,11 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
 BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region);
 struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
 void ensure_window_surface_contents(HWND hwnd);
+void wayland_windows_unmap(void);
+void wayland_windows_detach(void);
+void wayland_windows_attach(void);
+void wayland_windows_show(void);
+void wayland_win_data_restore_contents(struct wayland_win_data *data);
 
 /**********************************************************************
  *          Wayland Keyboard
@@ -411,6 +475,7 @@ void ensure_window_surface_contents(HWND hwnd);
 
 void wayland_keyboard_init(struct wl_keyboard *wl_keyboard);
 void wayland_keyboard_deinit(void);
+void wayland_keyboard_release_keys(void);
 const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl);
 void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
 
@@ -421,6 +486,8 @@ void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
 void wayland_pointer_init(struct wl_pointer *wl_pointer);
 void wayland_pointer_deinit(void);
 void wayland_pointer_clear_constraint(void);
+void wayland_pointer_clear_cursor(void);
+void wayland_pointer_release_buttons(void);
 
 /**********************************************************************
  *          Wayland text input
@@ -428,12 +495,16 @@ void wayland_pointer_clear_constraint(void);
 
 void wayland_text_input_init(void);
 void wayland_text_input_deinit(void);
+void wayland_text_input_cancel(void);
 
 /**********************************************************************
  *          Wayland data device
  */
 
 void wayland_data_device_init(void);
+void wayland_data_device_detach(void);
+void wayland_data_device_attach(void);
+void wayland_data_device_reoffer(void);
 
 /**********************************************************************
  *          Helpers

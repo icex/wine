@@ -46,7 +46,11 @@ struct wayland_window_surface
     struct window_surface header;
     struct wayland_buffer_queue *wayland_buffer_queue;
     BOOL layered;
+    struct wl_list link;
 };
+
+static struct wl_list window_surfaces = {&window_surfaces, &window_surfaces};
+static pthread_mutex_t window_surfaces_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static struct wayland_window_surface *wayland_window_surface_cast(
     struct window_surface *window_surface)
@@ -79,8 +83,9 @@ static void wayland_buffer_queue_destroy(struct wayland_buffer_queue *queue)
         wl_list_init(&shm_buffer->link);
         /* Since this buffer may still be busy, attach it to the per-process
          * wl_event_queue to handle any future buffer release events. */
-        wl_proxy_set_queue((struct wl_proxy *)shm_buffer->wl_buffer,
-                           process_wayland.wl_event_queue);
+        if (shm_buffer->wl_buffer)
+            wl_proxy_set_queue((struct wl_proxy *)shm_buffer->wl_buffer,
+                               process_wayland.wl_event_queue);
         wayland_shm_buffer_unref(shm_buffer);
     }
 
@@ -368,9 +373,9 @@ static void wayland_shm_buffer_copy_shape(struct wayland_shm_buffer *buffer, con
 /***********************************************************************
  *           wayland_window_surface_flush
  */
-static BOOL wayland_window_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
-                                         const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
-                                         const BITMAPINFO *shape_info, const void *shape_bits)
+static BOOL do_window_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                                    const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                    const BITMAPINFO *shape_info, const void *shape_bits)
 {
     RECT surface_rect = {.right = color_info->bmiHeader.biWidth, .bottom = abs(color_info->bmiHeader.biHeight)};
     struct wayland_window_surface *wws = wayland_window_surface_cast(window_surface);
@@ -453,6 +458,21 @@ done:
     return flushed;
 }
 
+static BOOL wayland_window_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                                         const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                         const BITMAPINFO *shape_info, const void *shape_bits)
+{
+    BOOL flushed;
+
+    /* Other threads can wait for this surface with the lock of win32u, that is needed to make the
+     * windows again. What isn't shown now is after that, see wayland_windows_show(). */
+    if (!wayland_try_enter()) return FALSE;
+    flushed = do_window_surface_flush(window_surface, rect, dirty, color_info, color_bits,
+                                      shape_changed, shape_info, shape_bits);
+    wayland_leave();
+    return flushed;
+}
+
 /***********************************************************************
  *           wayland_window_surface_destroy
  */
@@ -462,7 +482,12 @@ static void wayland_window_surface_destroy(struct window_surface *window_surface
 
     TRACE("surface=%p\n", wws);
 
+    wayland_enter();
+    pthread_mutex_lock(&window_surfaces_mutex);
+    wl_list_remove(&wws->link);
+    pthread_mutex_unlock(&window_surfaces_mutex);
     wayland_buffer_queue_destroy(wws->wayland_buffer_queue);
+    wayland_leave();
 }
 
 static const struct window_surface_funcs wayland_window_surface_funcs =
@@ -504,9 +529,50 @@ static struct window_surface *wayland_window_surface_create(HWND hwnd, const REC
                                         layered ? WL_SHM_FORMAT_ARGB8888 :
                                                   WL_SHM_FORMAT_XRGB8888);
         wws->layered = layered;
+        pthread_mutex_lock(&window_surfaces_mutex);
+        wl_list_insert(&window_surfaces, &wws->link);
+        pthread_mutex_unlock(&window_surfaces_mutex);
     }
 
     return window_surface;
+}
+
+/***********************************************************************
+ *           wayland_window_surfaces_detach
+ *
+ * What is drawn in them stays. The Wayland objects of the buffers must be gone.
+ */
+void wayland_window_surfaces_detach(void)
+{
+    struct wayland_window_surface *wws;
+    struct wayland_buffer_queue *queue;
+
+    pthread_mutex_lock(&window_surfaces_mutex);
+    wl_list_for_each(wws, &window_surfaces, link)
+    {
+        if (!(queue = wws->wayland_buffer_queue)) continue;
+        while (!wl_list_empty(&queue->buffer_list))
+        {
+            struct wayland_shm_buffer *shm_buffer = wl_container_of(queue->buffer_list.next, shm_buffer, link);
+            wl_list_remove(&shm_buffer->link);
+            wl_list_init(&shm_buffer->link);
+            wayland_shm_buffer_unref(shm_buffer);
+        }
+        wl_event_queue_destroy(queue->wl_event_queue);
+        queue->wl_event_queue = NULL;
+    }
+    pthread_mutex_unlock(&window_surfaces_mutex);
+}
+
+void wayland_window_surfaces_attach(void)
+{
+    struct wayland_window_surface *wws;
+
+    pthread_mutex_lock(&window_surfaces_mutex);
+    wl_list_for_each(wws, &window_surfaces, link)
+        if (wws->wayland_buffer_queue)
+            wws->wayland_buffer_queue->wl_event_queue = wl_display_create_queue(process_wayland.wl_display);
+    pthread_mutex_unlock(&window_surfaces_mutex);
 }
 
 /***********************************************************************

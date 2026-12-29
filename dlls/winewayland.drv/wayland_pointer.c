@@ -222,6 +222,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
     pointer->focused_hwnd = hwnd;
     pointer->focused_bars = over_bars ? wl_surface : NULL;
     pointer->enter_serial = serial;
+    pointer->wait_for_enter = FALSE;
     pthread_mutex_unlock(&pointer->mutex);
 
     /* The cursor is undefined at every enter, so we set it again with
@@ -634,6 +635,45 @@ static void wayland_pointer_clear_cursor_surface(void)
     }
 }
 
+void wayland_pointer_clear_cursor(void)
+{
+    pthread_mutex_lock(&process_wayland.pointer.mutex);
+    wayland_pointer_clear_cursor_surface();
+    process_wayland.pointer.focused_bars = NULL;
+    process_wayland.pointer.button_serial = 0;
+    process_wayland.pointer.pending_warp = FALSE;
+    process_wayland.pointer.constraint_hwnd = NULL;
+    process_wayland.pointer.wait_for_enter = TRUE;
+    pthread_mutex_unlock(&process_wayland.pointer.mutex);
+}
+
+/* the compositor won't tell any more when they are released */
+void wayland_pointer_release_buttons(void)
+{
+    static const struct { int vkey; DWORD flags, data; } buttons[] =
+    {
+        { VK_LBUTTON, MOUSEEVENTF_LEFTUP },
+        { VK_RBUTTON, MOUSEEVENTF_RIGHTUP },
+        { VK_MBUTTON, MOUSEEVENTF_MIDDLEUP },
+        { VK_XBUTTON1, MOUSEEVENTF_XUP, XBUTTON1 },
+        { VK_XBUTTON2, MOUSEEVENTF_XUP, XBUTTON2 },
+    };
+    INPUT input = {.type = INPUT_MOUSE};
+    BYTE state[256];
+    unsigned int i;
+    HWND hwnd;
+
+    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+    NtUserGetAsyncKeyboardState(state);
+    for (i = 0; i < ARRAY_SIZE(buttons); i++)
+    {
+        if (!(state[buttons[i].vkey] & 0x80)) continue;
+        input.mi.dwFlags = buttons[i].flags;
+        input.mi.mouseData = buttons[i].data;
+        NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    }
+}
+
 static void wayland_pointer_update_cursor_surface(double scale)
 {
     struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
@@ -903,6 +943,10 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
             ERR("This function requires zwp_pointer_constraints_v1\n");
         return;
     }
+
+    /* Sway locks the pointer without having told that it's over the window, and
+     * then never tells it. The constraint is made when the pointer enters. */
+    if (pointer->wait_for_enter) wl_surface = NULL;
 
     is_visible = pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
     needs_lock = wl_surface &&
