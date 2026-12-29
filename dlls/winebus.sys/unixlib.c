@@ -412,6 +412,28 @@ BOOL bus_event_queue_input_report(struct list *queue, struct unix_device *device
     return TRUE;
 }
 
+/* whether they are the same device for the game, also when it has another node after a restart */
+BOOL is_same_device(const struct device_desc *a, const struct device_desc *b)
+{
+    return a->vid == b->vid && a->pid == b->pid && a->version == b->version && a->bus_type == b->bus_type &&
+           a->is_gamepad == b->is_gamepad && a->is_hidraw == b->is_hidraw &&
+           !wcscmp(a->product, b->product) && !wcscmp(a->serialnumber, b->serialnumber);
+}
+
+/* nothing may stay pressed on a device that is let go of */
+void hid_device_release_buttons(struct unix_device *iface)
+{
+    struct hid_device_state *state = &iface->hid_device_state;
+    unsigned int i;
+
+    for (i = 0; i < state->button_count; i++) hid_device_set_button(iface, i, FALSE);
+    for (i = 0; i < state->hatswitch_count; i++)
+    {
+        hid_device_set_hatswitch_x(iface, i, 0);
+        hid_device_set_hatswitch_y(iface, i, 0);
+    }
+}
+
 BOOL bus_event_queue_pop(struct list *queue, struct bus_event *event)
 {
     struct list *head = list_head(queue);

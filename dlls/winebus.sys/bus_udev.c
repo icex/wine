@@ -75,6 +75,7 @@
 
 #include "wine/debug.h"
 #include "wine/hid.h"
+#include "wine/session_away.h"
 #include "wine/unixlib.h"
 
 #ifdef HAS_PROPER_INPUT_HEADER
@@ -96,6 +97,11 @@ static struct list event_queue = LIST_INIT(event_queue);
 static struct list device_list = LIST_INIT(device_list);
 static const struct bus_options *options;
 
+/* Letting go of the devices, see wine/session_away.h. */
+static struct session_away session;
+static BOOL udev_away, use_inotify;
+static time_t back_since;
+
 struct base_device
 {
     struct unix_device unix_device;
@@ -105,6 +111,9 @@ struct base_device
     struct udev_device *udev_device;
     char devnode[MAX_PATH];
     int device_fd;
+
+    struct device_desc desc;
+    BOOL lost; /* device_fd is /dev/null, until the same device is found again */
 };
 
 static inline struct base_device *impl_from_unix_device(struct unix_device *iface)
@@ -115,6 +124,7 @@ static inline struct base_device *impl_from_unix_device(struct unix_device *ifac
 struct hidraw_device
 {
     struct base_device base;
+    struct hidraw_report_descriptor *descriptor; /* only if it can be let go of */
 };
 
 static inline struct hidraw_device *hidraw_impl_from_unix_device(struct unix_device *iface)
@@ -289,6 +299,7 @@ static void hidraw_device_destroy(struct unix_device *iface)
     struct hidraw_device *impl = hidraw_impl_from_unix_device(iface);
 
     udev_device_unref(impl->base.udev_device);
+    free(impl->descriptor);
 }
 
 static NTSTATUS hidraw_device_start(struct unix_device *iface)
@@ -315,6 +326,14 @@ static NTSTATUS hidraw_device_get_report_descriptor(struct unix_device *iface, B
 #ifdef HAVE_LINUX_HIDRAW_H
     struct hidraw_report_descriptor descriptor;
     struct hidraw_device *impl = hidraw_impl_from_unix_device(iface);
+
+    if (impl->descriptor)
+    {
+        *out_length = impl->descriptor->size;
+        if (length < impl->descriptor->size) return STATUS_BUFFER_TOO_SMALL;
+        memcpy(buffer, impl->descriptor->value, impl->descriptor->size);
+        return STATUS_SUCCESS;
+    }
 
     if (ioctl(impl->base.device_fd, HIDIOCGRDESCSIZE, &descriptor.size) == -1)
     {
@@ -1105,6 +1124,24 @@ static void lnxev_device_read_report(struct unix_device *iface)
         bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
 }
 
+/* what is pressed on it now, after it was let go of */
+static void lnxev_device_read_state(struct unix_device *iface)
+{
+    struct hid_device_state *state = &iface->hid_device_state;
+    struct lnxev_device *impl = lnxev_impl_from_unix_device(iface);
+    struct input_absinfo abs;
+    BYTE keys[(KEY_CNT + 7) / 8] = {0};
+    struct input_event ie = {.type = EV_KEY, .value = 1};
+    int i;
+
+    for (i = 0; i < ABS_CNT; i++)
+        if (ioctl(impl->base.device_fd, EVIOCGABS(i), &abs) != -1 && abs.maximum != abs.minimum) set_abs_axis_value(iface, i, abs.value);
+    ioctl(impl->base.device_fd, EVIOCGKEY(sizeof(keys)), keys);
+    for (ie.code = 0; ie.code < KEY_CNT; ie.code++)
+        if (test_bit(keys, ie.code)) set_report_from_event(iface, &ie);
+    bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
+}
+
 static NTSTATUS lnxev_device_haptics_start(struct unix_device *iface, UINT duration_ms,
                                            USHORT rumble_intensity, USHORT buzz_intensity,
                                            USHORT left_intensity, USHORT right_intensity)
@@ -1496,11 +1533,36 @@ static void get_device_subsystem_info(struct udev_device *dev, const char *subsy
     }
 }
 
+/* if it is a device that was let go of, gives it the file descriptor */
+static BOOL take_device_back(struct udev_device *dev, int fd, const char *devnode, const struct device_desc *desc)
+{
+    struct base_device *impl;
+
+    if (!back_since) return FALSE;
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct base_device, unix_device.entry)
+    {
+        if (!impl->lost || !is_same_device(&impl->desc, desc)) continue;
+        TRACE("dev %p, node %s, impl %p\n", dev, debugstr_a(devnode), impl);
+        dup3(fd, impl->device_fd, O_CLOEXEC);
+        close(fd);
+        udev_device_unref(impl->udev_device);
+        impl->udev_device = udev_device_ref(dev);
+        strcpy(impl->devnode, devnode);
+        impl->lost = FALSE;
+#ifdef HAS_PROPER_INPUT_HEADER
+        if (!desc->is_hidraw) lnxev_device_read_state(&impl->unix_device);
+#endif
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static NTSTATUS hidraw_device_create(struct udev_device *dev, int fd, const char *devnode, struct device_desc desc)
 {
 #ifdef HAVE_LINUX_HIDRAW_H
     static const WCHAR hidraw[] = {'h','i','d','r','a','w',0};
     static const WCHAR zeros[] = {'0','0','0','0',0};
+    struct hidraw_report_descriptor *descriptor;
     struct base_device *impl;
     char buffer[MAX_PATH];
 
@@ -1511,6 +1573,8 @@ static NTSTATUS hidraw_device_create(struct udev_device *dev, int fd, const char
     if (!desc.manufacturer[0]) memcpy(desc.manufacturer, hidraw, sizeof(hidraw));
     if (!desc.serialnumber[0]) memcpy(desc.serialnumber, zeros, sizeof(zeros));
 
+    if (take_device_back(dev, fd, devnode, &desc)) return STATUS_SUCCESS;
+
     if (!(impl = raw_device_create(&hidraw_device_vtbl, sizeof(struct hidraw_device))))
         return STATUS_NO_MEMORY;
     list_add_tail(&device_list, &impl->unix_device.entry);
@@ -1518,6 +1582,15 @@ static NTSTATUS hidraw_device_create(struct udev_device *dev, int fd, const char
     impl->udev_device = udev_device_ref(dev);
     strcpy(impl->devnode, devnode);
     impl->device_fd = fd;
+    impl->desc = desc;
+
+    /* the other bus asks for it while the device is away, to know whether it has the same one */
+    if (session.dir && (descriptor = calloc(1, sizeof(*descriptor))))
+    {
+        if (ioctl(fd, HIDIOCGRDESCSIZE, &descriptor->size) != -1 && ioctl(fd, HIDIOCGRDESC, descriptor) != -1)
+            hidraw_impl_from_unix_device(&impl->unix_device)->descriptor = descriptor;
+        else free(descriptor);
+    }
 
     TRACE("dev %p, node %s, desc %s.\n", dev, debugstr_a(devnode), debugstr_device_desc(&desc));
     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
@@ -1558,6 +1631,9 @@ static NTSTATUS lnxev_device_create(struct udev_device *dev, int fd, const char 
      */
     if (desc.input != -1) desc.version = 0;
 
+    if (is_xbox_gamepad(desc.vid, desc.pid)) desc.is_gamepad = TRUE; /* as it is set below */
+    if (take_device_back(dev, fd, devnode, &desc)) return STATUS_SUCCESS;
+
     if (!(impl = hid_device_create(&lnxev_device_vtbl, sizeof(struct lnxev_device))))
         return STATUS_NO_MEMORY;
     list_add_tail(&device_list, &impl->base.unix_device.entry);
@@ -1565,6 +1641,7 @@ static NTSTATUS lnxev_device_create(struct udev_device *dev, int fd, const char 
     impl->base.udev_device = udev_device_ref(dev);
     strcpy(impl->base.devnode, devnode);
     impl->base.device_fd = fd;
+    impl->base.desc = desc;
 
     for (int i = 0; i < ABS_CNT; i++)
     {
@@ -2136,6 +2213,90 @@ static void process_monitor_event(struct udev_monitor *monitor)
     udev_device_unref(dev);
 }
 
+/* returns the file descriptor of it */
+static int start_monitor(void)
+{
+    int fd = -1;
+
+#ifdef HAVE_SYS_INOTIFY_H
+    if (use_inotify) return create_inotify();
+#endif
+    udev_monitor = create_monitor(&fd);
+    return fd;
+}
+
+static void find_devices(void)
+{
+#ifdef HAVE_SYS_INOTIFY_H
+    if (use_inotify) build_initial_deviceset_direct();
+    else
+#endif
+    build_initial_deviceset_udevd();
+}
+
+/* The game keeps the devices. The file descriptors stay too, but are of /dev/null. */
+static void udev_let_go(void)
+{
+    struct hid_device_state *state;
+    struct base_device *impl;
+    int null;
+
+    TRACE("\n");
+    if ((null = open("/dev/null", O_RDWR | O_CLOEXEC)) == -1) return;
+
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct base_device, unix_device.entry)
+    {
+        if (impl->lost) continue;
+        impl->lost = TRUE;
+        impl->devnode[0] = 0;
+        if (impl->device_fd != -1) dup3(null, impl->device_fd, O_CLOEXEC);
+        if (impl->desc.is_hidraw) continue;
+
+        state = &impl->unix_device.hid_device_state;
+#ifdef HAS_PROPER_INPUT_HEADER
+        memset(lnxev_impl_from_unix_device(&impl->unix_device)->effect_ids, 0xff,
+               sizeof(lnxev_impl_from_unix_device(&impl->unix_device)->effect_ids));
+#endif
+        hid_device_release_buttons(&impl->unix_device);
+        bus_event_queue_input_report(&event_queue, &impl->unix_device, state->report_buf, state->report_len);
+    }
+    close(null);
+
+    if (udev_monitor) udev_monitor_unref(udev_monitor);
+    else close(poll_fds[0].fd);
+    udev_monitor = NULL;
+    poll_fds[0].fd = -1;
+    udev_away = TRUE;
+    back_since = 0;
+}
+
+static void udev_check_session(void)
+{
+    struct base_device *impl;
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (session_away_asked(&session))
+    {
+        if (!udev_away) udev_let_go();
+        else if (list_empty(&event_queue)) session_away_answer_once(&session, "controllers-udev", "away");
+        return;
+    }
+    if (udev_away && (poll_fds[0].fd = start_monitor()) >= 0)
+    {
+        udev_away = FALSE;
+        back_since = now.tv_sec + 1;
+        find_devices();
+    }
+    if (!udev_away) session_away_answer_once(&session, "controllers-udev", "here");
+    if (back_since && now.tv_sec >= back_since + CONTROLLERS_BACK_TIMEOUT)
+    {
+        back_since = 0;
+        LIST_FOR_EACH_ENTRY(impl, &device_list, struct base_device, unix_device.entry)
+            if (impl->lost) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+    }
+}
+
 NTSTATUS udev_bus_init(void *args)
 {
     int monitor_fd = -1;
@@ -2188,10 +2349,9 @@ NTSTATUS udev_bus_init(void *args)
     poll_fds[1].revents = 0;
     poll_count = 2;
 
-    if (!disable_udevd) build_initial_deviceset_udevd();
-#ifdef HAVE_SYS_INOTIFY_H
-    else build_initial_deviceset_direct();
-#endif
+    use_inotify = disable_udevd;
+    session_away_init(&session);
+    find_devices();
 
     return STATUS_SUCCESS;
 
@@ -2226,7 +2386,8 @@ NTSTATUS udev_bus_wait(void *args)
         close_count = 0;
         pthread_mutex_unlock(&udev_cs);
 
-        while (poll(pfd, count, -1) <= 0) {}
+        if (session.dir) poll(pfd, udev_away ? 2 : count, SESSION_AWAY_POLL_MS);
+        else while (poll(pfd, count, -1) <= 0) {}
 
         pthread_mutex_lock(&udev_cs);
         if (pfd[0].revents)
@@ -2243,6 +2404,7 @@ NTSTATUS udev_bus_wait(void *args)
             impl = find_device_from_fd(pfd[i].fd);
             if (impl) impl->read_report(&impl->unix_device);
         }
+        if (session.dir) udev_check_session();
         pthread_mutex_unlock(&udev_cs);
     }
 

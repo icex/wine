@@ -52,6 +52,7 @@
 
 #include "wine/debug.h"
 #include "wine/hid.h"
+#include "wine/session_away.h"
 #include "wine/unixlib.h"
 
 #include "unix_private.h"
@@ -62,6 +63,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
 static pthread_mutex_t sdl_cs = PTHREAD_MUTEX_INITIALIZER;
 static const struct bus_options *options;
+
+/* Letting go of the controllers, see wine/session_away.h. Protected by sdl_cs, session is only for the main loop. */
+static struct session_away session;
+static UINT session_checked;
+static time_t back_since;
+static BOOL sdl_away, sdl_stopping;
 
 static void *sdl_handle = NULL;
 static UINT quit_event = -1;
@@ -123,6 +130,8 @@ static int (*pSDL_JoystickRumbleTriggers)(SDL_Joystick *joystick, Uint16 left_ru
 static Uint16 (*pSDL_JoystickGetProduct)(SDL_Joystick * joystick);
 static Uint16 (*pSDL_JoystickGetProductVersion)(SDL_Joystick * joystick);
 static Uint16 (*pSDL_JoystickGetVendor)(SDL_Joystick * joystick);
+static void (*pSDL_Quit)(void);
+static Uint8 (*pSDL_JoystickGetButton)(SDL_Joystick *joystick, int button);
 static SDL_JoystickType (*pSDL_JoystickGetType)(SDL_Joystick * joystick);
 static const char *(*pSDL_JoystickGetSerial)(SDL_Joystick * joystick);
 
@@ -152,6 +161,17 @@ struct sdl_device
     LONG effect_flags;
     int axis_offset;
     BOOL axes_known;
+
+    struct device_desc desc;
+    BOOL lost;                    /* has no SDL objects, until the same controller is found again */
+    struct sdl_effect *effects;   /* what has to be given to it again, if games are saved */
+    int gain;
+};
+
+struct sdl_effect
+{
+    SDL_HapticEffect effect; /* type 0 if there is none */
+    int iterations;          /* 0 if it was stopped */
 };
 
 static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
@@ -159,12 +179,27 @@ static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface
     return CONTAINING_RECORD(iface, struct sdl_device, unix_device);
 }
 
+/* before SDL is used for a device outside of the main loop; FALSE if there is nothing to use */
+static BOOL sdl_device_enter(struct sdl_device *impl)
+{
+    if (!session.dir) return TRUE;
+    pthread_mutex_lock(&sdl_cs);
+    if (!impl->lost) return TRUE;
+    pthread_mutex_unlock(&sdl_cs);
+    return FALSE;
+}
+
+static void sdl_device_leave(void)
+{
+    if (session.dir) pthread_mutex_unlock(&sdl_cs);
+}
+
 static struct sdl_device *find_device_from_id(SDL_JoystickID id)
 {
     struct sdl_device *impl;
 
     LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
-        if (impl->id == id && impl->axis_offset == 0) return impl;
+        if (impl->id == id && impl->axis_offset == 0 && !impl->lost) return impl;
 
     return NULL;
 }
@@ -176,7 +211,7 @@ static struct sdl_device *find_device_from_id_and_axis(SDL_JoystickID id, int ax
     LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
     {
         USHORT count = impl->unix_device.hid_device_state.abs_axis_count;
-        if (impl->id == id && impl->axis_offset <= axis && impl->axis_offset + count > axis)
+        if (impl->id == id && !impl->lost && impl->axis_offset <= axis && impl->axis_offset + count > axis)
             return impl;
     }
 
@@ -250,7 +285,10 @@ static BOOL descriptor_add_haptic(struct sdl_device *impl, BOOL force)
     }
 
     impl->haptic_effect_id = -1;
+    impl->gain = -1;
     for (i = 0; i < ARRAY_SIZE(impl->effect_ids); ++i) impl->effect_ids[i] = -1;
+    if (session.dir && (impl->effect_support & EFFECT_SUPPORT_PHYSICAL))
+        impl->effects = calloc(ARRAY_SIZE(impl->effect_ids), sizeof(*impl->effects));
     return TRUE;
 }
 
@@ -439,6 +477,8 @@ static NTSTATUS build_controller_report_descriptor(struct unix_device *iface)
 
 static void sdl_device_destroy(struct unix_device *iface)
 {
+    struct sdl_device *impl = impl_from_unix_device(iface);
+    free(impl->effects);
 }
 
 static NTSTATUS sdl_device_start(struct unix_device *iface)
@@ -456,9 +496,13 @@ static void sdl_device_stop(struct unix_device *iface)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
 
-    pSDL_JoystickClose(impl->sdl_joystick);
-    if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
-    if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+    if (sdl_device_enter(impl))
+    {
+        pSDL_JoystickClose(impl->sdl_joystick);
+        if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
+        if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+        sdl_device_leave();
+    }
 
     pthread_mutex_lock(&sdl_cs);
     impl->started = FALSE;
@@ -476,6 +520,7 @@ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duratio
           iface, duration_ms, rumble_intensity, buzz_intensity, left_intensity, right_intensity);
 
     if (!(impl->effect_support & EFFECT_SUPPORT_HAPTICS)) return STATUS_NOT_SUPPORTED;
+    if (!sdl_device_enter(impl)) return STATUS_SUCCESS;
 
     if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
     {
@@ -505,6 +550,7 @@ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duratio
         pSDL_HapticRumblePlay(impl->sdl_haptic, magnitude, duration_ms);
     }
 
+    sdl_device_leave();
     return STATUS_SUCCESS;
 }
 
@@ -513,6 +559,8 @@ static NTSTATUS sdl_device_haptics_stop(struct unix_device *iface)
     struct sdl_device *impl = impl_from_unix_device(iface);
 
     TRACE("iface %p.\n", iface);
+
+    if (!sdl_device_enter(impl)) return STATUS_SUCCESS;
 
     if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
     {
@@ -525,7 +573,26 @@ static NTSTATUS sdl_device_haptics_stop(struct unix_device *iface)
     else if (impl->effect_support & WINE_SDL_HAPTIC_RUMBLE)
         pSDL_HapticRumbleStop(impl->sdl_haptic);
 
+    sdl_device_leave();
     return STATUS_SUCCESS;
+}
+
+static void sdl_device_set_gain(struct sdl_device *impl, int percent)
+{
+    impl->gain = percent;
+    if (!sdl_device_enter(impl)) return;
+    pSDL_HapticSetGain(impl->sdl_haptic, percent);
+    sdl_device_leave();
+}
+
+static void sdl_device_stop_effects(struct sdl_device *impl)
+{
+    unsigned int i;
+
+    if (impl->effects) for (i = 0; i < ARRAY_SIZE(impl->effect_ids); ++i) impl->effects[i].iterations = 0;
+    if (!sdl_device_enter(impl)) return;
+    pSDL_HapticStopAll(impl->sdl_haptic);
+    sdl_device_leave();
 }
 
 static NTSTATUS sdl_device_physical_device_control(struct unix_device *iface, USAGE control)
@@ -538,31 +605,42 @@ static NTSTATUS sdl_device_physical_device_control(struct unix_device *iface, US
     switch (control)
     {
     case PID_USAGE_DC_ENABLE_ACTUATORS:
-        pSDL_HapticSetGain(impl->sdl_haptic, 100);
+        sdl_device_set_gain(impl, 100);
         InterlockedOr(&impl->effect_flags, EFFECT_STATE_ACTUATORS_ENABLED);
         return STATUS_SUCCESS;
     case PID_USAGE_DC_DISABLE_ACTUATORS:
-        pSDL_HapticSetGain(impl->sdl_haptic, 0);
+        sdl_device_set_gain(impl, 0);
         InterlockedAnd(&impl->effect_flags, ~EFFECT_STATE_ACTUATORS_ENABLED);
         return STATUS_SUCCESS;
     case PID_USAGE_DC_STOP_ALL_EFFECTS:
-        pSDL_HapticStopAll(impl->sdl_haptic);
+        sdl_device_stop_effects(impl);
         return STATUS_SUCCESS;
     case PID_USAGE_DC_DEVICE_RESET:
-        pSDL_HapticStopAll(impl->sdl_haptic);
+        sdl_device_stop_effects(impl);
+        if (impl->effects) memset(impl->effects, 0, ARRAY_SIZE(impl->effect_ids) * sizeof(*impl->effects));
+        if (!sdl_device_enter(impl)) return STATUS_SUCCESS;
         for (i = 0; i < ARRAY_SIZE(impl->effect_ids); ++i)
         {
             if (impl->effect_ids[i] < 0) continue;
             pSDL_HapticDestroyEffect(impl->sdl_haptic, impl->effect_ids[i]);
             impl->effect_ids[i] = -1;
         }
+        sdl_device_leave();
         return STATUS_SUCCESS;
     case PID_USAGE_DC_DEVICE_PAUSE:
-        pSDL_HapticPause(impl->sdl_haptic);
+        if (sdl_device_enter(impl))
+        {
+            pSDL_HapticPause(impl->sdl_haptic);
+            sdl_device_leave();
+        }
         InterlockedOr(&impl->effect_flags, EFFECT_STATE_DEVICE_PAUSED);
         return STATUS_SUCCESS;
     case PID_USAGE_DC_DEVICE_CONTINUE:
-        pSDL_HapticUnpause(impl->sdl_haptic);
+        if (sdl_device_enter(impl))
+        {
+            pSDL_HapticUnpause(impl->sdl_haptic);
+            sdl_device_leave();
+        }
         InterlockedAnd(&impl->effect_flags, ~EFFECT_STATE_DEVICE_PAUSED);
         return STATUS_SUCCESS;
     }
@@ -576,7 +654,7 @@ static NTSTATUS sdl_device_physical_device_set_gain(struct unix_device *iface, B
 
     TRACE("iface %p, percent %#x.\n", iface, percent);
 
-    pSDL_HapticSetGain(impl->sdl_haptic, percent);
+    sdl_device_set_gain(impl, percent);
 
     return STATUS_SUCCESS;
 }
@@ -585,16 +663,17 @@ static NTSTATUS sdl_device_physical_effect_control(struct unix_device *iface, BY
                                                    USAGE control, BYTE iterations)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
-    int id = impl->effect_ids[index];
+    int id;
 
     TRACE("iface %p, index %u, control %04x, iterations %u.\n", iface, index, control, iterations);
 
-    if (id < 0) return STATUS_SUCCESS;
+    if (control == PID_USAGE_OP_EFFECT_START_SOLO) sdl_device_stop_effects(impl);
+    if (impl->effects) impl->effects[index].iterations = control == PID_USAGE_OP_EFFECT_STOP ? 0 : iterations;
 
-    switch (control)
+    if (!sdl_device_enter(impl)) return STATUS_SUCCESS;
+    if ((id = impl->effect_ids[index]) >= 0) switch (control)
     {
     case PID_USAGE_OP_EFFECT_START_SOLO:
-        pSDL_HapticStopAll(impl->sdl_haptic);
         /* fallthrough */
     case PID_USAGE_OP_EFFECT_START:
         pSDL_HapticRunEffect(impl->sdl_haptic, id, (iterations == 0xff ? SDL_HAPTIC_INFINITY : iterations));
@@ -603,6 +682,7 @@ static NTSTATUS sdl_device_physical_effect_control(struct unix_device *iface, BY
         pSDL_HapticStopEffect(impl->sdl_haptic, id);
         break;
     }
+    sdl_device_leave();
 
     return STATUS_SUCCESS;
 }
@@ -653,9 +733,8 @@ static NTSTATUS sdl_device_physical_effect_update(struct unix_device *iface, BYT
                                                   struct effect_params *params)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
-    int id = impl->effect_ids[index];
     SDL_HapticEffect effect = {0};
-    int i;
+    int i, id;
     INT32 direction;
     NTSTATUS status;
 
@@ -761,8 +840,11 @@ static NTSTATUS sdl_device_physical_effect_update(struct unix_device *iface, BYT
         break;
     }
 
-    if (id < 0) impl->effect_ids[index] = pSDL_HapticNewEffect(impl->sdl_haptic, &effect);
+    if (impl->effects) impl->effects[index].effect = effect;
+    if (!sdl_device_enter(impl)) return STATUS_SUCCESS;
+    if ((id = impl->effect_ids[index]) < 0) impl->effect_ids[index] = pSDL_HapticNewEffect(impl->sdl_haptic, &effect);
     else pSDL_HapticUpdateEffect(impl->sdl_haptic, id, &effect);
+    sdl_device_leave();
 
     return STATUS_SUCCESS;
 }
@@ -955,6 +1037,78 @@ BOOL is_sdl_ignored_device(WORD vid, WORD pid)
     return FALSE;
 }
 
+/* gives a device that was let go of its new SDL objects, with what it had in the old ones */
+static void sdl_device_come_back(struct sdl_device *impl, SDL_Joystick *joystick, SDL_GameController *controller,
+                                 SDL_JoystickID id)
+{
+    struct unix_device *iface = &impl->unix_device;
+    struct hid_device_state *state = &iface->hid_device_state;
+    int i;
+
+    TRACE("impl %p, id %d\n", impl, id);
+
+    impl->sdl_joystick = joystick;
+    impl->sdl_controller = controller;
+    impl->id = id;
+    impl->lost = FALSE;
+
+    if (controller)
+    {
+        for (i = 0; i < SDL_CONTROLLER_AXIS_MAX; i++)
+        {
+            int value = pSDL_GameControllerGetAxis(controller, i);
+            if (i == SDL_CONTROLLER_AXIS_LEFTY || i == SDL_CONTROLLER_AXIS_RIGHTY) value = -value - 1;
+            hid_device_set_abs_axis(iface, i, value);
+        }
+        for (i = 0; i <= SDL_CONTROLLER_BUTTON_DPAD_RIGHT; i++)
+        {
+            SDL_Event event = {.cbutton = {.type = SDL_CONTROLLERBUTTONDOWN, .which = id, .button = i, .state = SDL_PRESSED}};
+            if (pSDL_GameControllerGetButton(controller, i)) set_report_from_controller_event(impl, &event);
+        }
+    }
+    else
+    {
+        for (i = 0; i < state->abs_axis_count; i++)
+            hid_device_set_abs_axis(iface, i, pSDL_JoystickGetAxis(joystick, impl->axis_offset + i));
+        for (i = 0; !impl->axis_offset && i < state->hatswitch_count; i++)
+            set_hat_value(iface, i, pSDL_JoystickGetHat(joystick, i));
+        for (i = 0; !impl->axis_offset && i < state->button_count; i++)
+            hid_device_set_button(iface, i, pSDL_JoystickGetButton(joystick, i));
+    }
+    bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
+
+    if (impl->axis_offset || !(impl->effect_support & ~WINE_SDL_JOYSTICK_RUMBLE) ||
+        !(impl->sdl_haptic = pSDL_HapticOpenFromJoystick(joystick))) return;
+    if (impl->effect_support & WINE_SDL_HAPTIC_RUMBLE) pSDL_HapticRumbleInit(impl->sdl_haptic);
+    if (impl->gain >= 0) pSDL_HapticSetGain(impl->sdl_haptic, impl->gain);
+    if (impl->effect_flags & EFFECT_STATE_DEVICE_PAUSED) pSDL_HapticPause(impl->sdl_haptic);
+    for (i = 0; impl->effects && i < ARRAY_SIZE(impl->effect_ids); i++)
+    {
+        struct sdl_effect *effect = &impl->effects[i];
+        if (!effect->effect.type) continue;
+        if ((impl->effect_ids[i] = pSDL_HapticNewEffect(impl->sdl_haptic, &effect->effect)) < 0) continue;
+        if (effect->iterations) pSDL_HapticRunEffect(impl->sdl_haptic, impl->effect_ids[i],
+                                                     effect->iterations == 0xff ? SDL_HAPTIC_INFINITY : effect->iterations);
+    }
+}
+
+static BOOL sdl_take_back(const struct device_desc *desc, SDL_Joystick *joystick, SDL_GameController *controller,
+                          SDL_JoystickID id)
+{
+    SDL_JoystickID old = -1;
+    struct sdl_device *impl;
+
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
+    {
+        if (!impl->lost || (old != -1 && impl->id != old) || (!impl->axis_offset && !is_same_device(&impl->desc, desc)))
+            continue;
+        if (old == -1 && impl->axis_offset) continue;
+        old = impl->id; /* a split one has several, the first of them without an offset */
+        sdl_device_come_back(impl, joystick, controller, id);
+    }
+    return old != -1;
+}
+
 static void sdl_add_device(unsigned int index)
 {
     struct device_desc desc =
@@ -1026,6 +1180,10 @@ static void sdl_add_device(unsigned int index)
         desc.is_gamepad = (axis_count == 6  && button_count >= 14);
     }
 
+    strcpy(buffer, product);
+    ntdll_umbstowcs(buffer, strlen(buffer) + 1, desc.product, ARRAY_SIZE(desc.product));
+    if (back_since && sdl_take_back(&desc, joystick, controller, id)) return;
+
     axis_offset = 0;
     do
     {
@@ -1043,6 +1201,7 @@ static void sdl_add_device(unsigned int index)
         impl->sdl_controller = controller;
         impl->id = id;
         impl->axis_offset = axis_offset;
+        impl->desc = desc;
 
         if (impl->sdl_controller) status = build_controller_report_descriptor(&impl->unix_device);
         else status = build_joystick_report_descriptor(&impl->unix_device, &desc);
@@ -1109,11 +1268,142 @@ static void process_device_event(SDL_Event *event)
     pthread_mutex_unlock(&sdl_cs);
 }
 
-NTSTATUS sdl_bus_init(void *args)
+static BOOL sdl_start(void)
 {
     const char *mapping;
     int i;
 
+    /* CW-Bug-Id: #23185: Disable SDL 2.30 new behavior, we need the steam virtual
+     * controller name to figure which slot number it represents. */
+    pSDL_SetHintWithPriority("SteamVirtualGamepadInfo", "", SDL_HINT_OVERRIDE);
+    unsetenv("SteamVirtualGamepadInfo");
+
+    if (pSDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) < 0)
+    {
+        ERR("could not init SDL: %s\n", pSDL_GetError());
+        return FALSE;
+    }
+
+    if ((quit_event = pSDL_RegisterEvents(1)) == -1)
+    {
+        ERR("error registering quit event\n");
+        return FALSE;
+    }
+
+    if (TRACE_ON(hid))
+    {
+        pSDL_LogSetPriority(SDL_LOG_CATEGORY_INPUT, SDL_LOG_PRIORITY_VERBOSE);
+    }
+
+    pSDL_JoystickEventState(SDL_ENABLE);
+    pSDL_GameControllerEventState(SDL_ENABLE);
+
+    /* Process mappings */
+    if (pSDL_GameControllerAddMapping)
+    {
+        if ((mapping = getenv("SDL_GAMECONTROLLERCONFIG")))
+        {
+            TRACE("Setting environment mapping %s\n", debugstr_a(mapping));
+            if (pSDL_GameControllerAddMapping(mapping) < 0)
+                WARN("Failed to add environment mapping %s\n", pSDL_GetError());
+        }
+        else for (i = 0; i < options->mappings_count; ++i)
+        {
+            TRACE("Setting registry mapping %s\n", debugstr_a(options->mappings[i]));
+            if (pSDL_GameControllerAddMapping(options->mappings[i]) < 0)
+                WARN("Failed to add registry mapping %s\n", pSDL_GetError());
+        }
+    }
+    return TRUE;
+}
+
+/* Closes all of SDL. The game keeps its controllers, with nothing pressed on them. */
+static void sdl_let_go(void)
+{
+    struct hid_device_state *state;
+    struct sdl_device *impl;
+    unsigned int i;
+
+    TRACE("\n");
+    pthread_mutex_lock(&sdl_cs);
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
+    {
+        if (impl->lost) continue;
+        impl->lost = TRUE;
+
+        state = &impl->unix_device.hid_device_state;
+        for (i = 0; impl->sdl_controller && i < SDL_CONTROLLER_AXIS_MAX; i++)
+            hid_device_set_abs_axis(&impl->unix_device, i, i == SDL_CONTROLLER_AXIS_LEFTY || i == SDL_CONTROLLER_AXIS_RIGHTY ? -1 : 0);
+        hid_device_release_buttons(&impl->unix_device);
+        bus_event_queue_input_report(&event_queue, &impl->unix_device, state->report_buf, state->report_len);
+
+        for (i = 0; i < ARRAY_SIZE(impl->effect_ids); i++)
+        {
+            /* one that came to its end is not started again */
+            if (impl->effects && (impl->effect_support & SDL_HAPTIC_STATUS) && impl->effect_ids[i] >= 0 &&
+                pSDL_HapticGetEffectStatus(impl->sdl_haptic, impl->effect_ids[i]) != 1) impl->effects[i].iterations = 0;
+            impl->effect_ids[i] = -1;
+        }
+        impl->haptic_effect_id = -1;
+        if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+        if (impl->sdl_controller && !impl->axis_offset) pSDL_GameControllerClose(impl->sdl_controller);
+        if (!impl->axis_offset) pSDL_JoystickClose(impl->sdl_joystick);
+        impl->sdl_haptic = NULL;
+        impl->sdl_controller = NULL;
+        impl->sdl_joystick = NULL;
+    }
+    pSDL_Quit();
+    sdl_away = TRUE;
+    back_since = 0;
+    pthread_mutex_unlock(&sdl_cs);
+}
+
+static void sdl_unplug_lost_devices(void)
+{
+    struct sdl_device *impl;
+
+    pthread_mutex_lock(&sdl_cs);
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
+        if (impl->lost) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+    back_since = 0;
+    pthread_mutex_unlock(&sdl_cs);
+}
+
+/* returns whether SDL can be used */
+static BOOL sdl_check_session(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (sdl_away || (UINT)(now.tv_sec * 1000 + now.tv_nsec / 1000000) - session_checked >= SESSION_AWAY_POLL_MS)
+    {
+        session_checked = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        if (session_away_asked(&session))
+        {
+            if (!sdl_away)
+            {
+                sdl_let_go();
+                return FALSE;
+            }
+            session_away_answer_once(&session, "controllers-sdl", "away");
+        }
+        else
+        {
+            if (sdl_away && sdl_start())
+            {
+                /* They come as events. */
+                sdl_away = FALSE;
+                back_since = now.tv_sec + 1;
+            }
+            if (!sdl_away) session_away_answer_once(&session, "controllers-sdl", "here");
+        }
+    }
+    if (back_since && now.tv_sec >= back_since + CONTROLLERS_BACK_TIMEOUT) sdl_unplug_lost_devices();
+    return !sdl_away;
+}
+
+NTSTATUS sdl_bus_init(void *args)
+{
     TRACE("args %p\n", args);
 
     options = (struct bus_options *)args;
@@ -1179,6 +1469,8 @@ NTSTATUS sdl_bus_init(void *args)
     LOAD_FUNCPTR(SDL_LogSetPriority);
     LOAD_FUNCPTR(SDL_SetHintWithPriority);
 #undef LOAD_FUNCPTR
+    pSDL_Quit = dlsym(sdl_handle, "SDL_Quit");
+    pSDL_JoystickGetButton = dlsym(sdl_handle, "SDL_JoystickGetButton");
     pSDL_JoystickRumble = dlsym(sdl_handle, "SDL_JoystickRumble");
     pSDL_JoystickRumbleTriggers = dlsym(sdl_handle, "SDL_JoystickRumbleTriggers");
     pSDL_JoystickGetProduct = dlsym(sdl_handle, "SDL_JoystickGetProduct");
@@ -1187,47 +1479,10 @@ NTSTATUS sdl_bus_init(void *args)
     pSDL_JoystickGetType = dlsym(sdl_handle, "SDL_JoystickGetType");
     pSDL_JoystickGetSerial = dlsym(sdl_handle, "SDL_JoystickGetSerial");
 
-    /* CW-Bug-Id: #23185: Disable SDL 2.30 new behavior, we need the steam virtual
-     * controller name to figure which slot number it represents. */
-    pSDL_SetHintWithPriority("SteamVirtualGamepadInfo", "", SDL_HINT_OVERRIDE);
-    unsetenv("SteamVirtualGamepadInfo");
+    session_away_init(&session);
+    if (!pSDL_Quit || !pSDL_JoystickGetButton) session.dir = NULL;
 
-    if (pSDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) < 0)
-    {
-        ERR("could not init SDL: %s\n", pSDL_GetError());
-        goto failed;
-    }
-
-    if ((quit_event = pSDL_RegisterEvents(1)) == -1)
-    {
-        ERR("error registering quit event\n");
-        goto failed;
-    }
-
-    if (TRACE_ON(hid))
-    {
-        pSDL_LogSetPriority(SDL_LOG_CATEGORY_INPUT, SDL_LOG_PRIORITY_VERBOSE);
-    }
-
-    pSDL_JoystickEventState(SDL_ENABLE);
-    pSDL_GameControllerEventState(SDL_ENABLE);
-
-    /* Process mappings */
-    if (pSDL_GameControllerAddMapping)
-    {
-        if ((mapping = getenv("SDL_GAMECONTROLLERCONFIG")))
-        {
-            TRACE("Setting environment mapping %s\n", debugstr_a(mapping));
-            if (pSDL_GameControllerAddMapping(mapping) < 0)
-                WARN("Failed to add environment mapping %s\n", pSDL_GetError());
-        }
-        else for (i = 0; i < options->mappings_count; ++i)
-        {
-            TRACE("Setting registry mapping %s\n", debugstr_a(options->mappings[i]));
-            if (pSDL_GameControllerAddMapping(options->mappings[i]) < 0)
-                WARN("Failed to add registry mapping %s\n", pSDL_GetError());
-        }
-    }
+    if (!sdl_start()) goto failed;
 
     return STATUS_SUCCESS;
 
@@ -1248,6 +1503,12 @@ NTSTATUS sdl_bus_wait(void *args)
     do
     {
         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+        if (session.dir && !sdl_check_session())
+        {
+            event.type = sdl_stopping ? quit_event : 0;
+            if (!sdl_stopping && list_empty(&event_queue)) usleep(SESSION_AWAY_POLL_MS * 1000);
+            continue;
+        }
         if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
         else check_all_devices_effects_state();
     } while (event.type != quit_event);
@@ -1264,6 +1525,17 @@ NTSTATUS sdl_bus_stop(void *args)
     SDL_Event event;
 
     if (!sdl_handle) return STATUS_SUCCESS;
+    if (session.dir)
+    {
+        pthread_mutex_lock(&sdl_cs);
+        sdl_stopping = TRUE;
+        if (sdl_away)
+        {
+            pthread_mutex_unlock(&sdl_cs);
+            return STATUS_SUCCESS;
+        }
+        pthread_mutex_unlock(&sdl_cs);
+    }
 
     event.type = quit_event;
     if (pSDL_PushEvent(&event) != 1)
