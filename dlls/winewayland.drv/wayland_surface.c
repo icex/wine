@@ -150,10 +150,10 @@ void wp_fractional_scale_handle_scale(void* user_data,
 
     TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
 
-    if (!(data = wayland_win_data_get(hwnd))) return;
+    if (!(data = wayland_win_data_get_user(hwnd))) return;
     if (!(surface = data->wayland_surface) || scale == surface->window.scale)
     {
-        wayland_win_data_release(data);
+        wayland_win_data_release_user(data);
         return;
     }
 
@@ -170,7 +170,7 @@ void wp_fractional_scale_handle_scale(void* user_data,
         surface->processing.processed = TRUE;
     }
 
-    wayland_win_data_release(data);
+    wayland_win_data_release_user(data);
     NtUserExposeWindowSurface(hwnd, 0, NULL, 0);
 }
 
@@ -1245,14 +1245,14 @@ static void wayland_client_surface_update(struct client_surface *client)
     HWND hwnd = client->hwnd, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
     struct wayland_win_data *data;
 
-    if (!(data = wayland_win_data_get(hwnd))) return;
+    if (!(data = wayland_win_data_get_user(hwnd))) return;
 
     if (toplevel && NtUserIsWindowVisible(hwnd))
         wayland_client_surface_attach(surface, toplevel);
     else
         wayland_client_surface_attach(surface, NULL);
 
-    wayland_win_data_release(data);
+    wayland_win_data_release_user(data);
 }
 
 static void wayland_client_surface_present(struct client_surface *client, HDC hdc)

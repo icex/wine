@@ -148,6 +148,23 @@ void wayland_win_data_release(struct wayland_win_data *data)
     pthread_mutex_unlock(&win_data_mutex);
 }
 
+/* For what calls window functions of win32u with the data. Those take the lock of win32u, and win32u
+ * flushes window surfaces with it, which takes ours: always that one first. */
+struct wayland_win_data *wayland_win_data_get_user(HWND hwnd)
+{
+    struct wayland_win_data *data;
+
+    user_lock();
+    if (!(data = wayland_win_data_get(hwnd))) user_unlock();
+    return data;
+}
+
+void wayland_win_data_release_user(struct wayland_win_data *data)
+{
+    wayland_win_data_release(data);
+    user_unlock();
+}
+
 /* whether something behind the window can be seen through it */
 static BOOL wayland_win_data_is_see_through(struct wayland_win_data *data)
 {
@@ -469,7 +486,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      * acquire the lock itself internally. */
     if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && (surface || is_root)) toplevel = owner_hint;
 
-    if (!(data = wayland_win_data_get(hwnd))) return;
+    if (!(data = wayland_win_data_get_user(hwnd))) return;
     toplevel_data = toplevel && toplevel != hwnd ? wayland_win_data_get_nolock(toplevel) : NULL;
     toplevel_surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
 
@@ -503,7 +520,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         wayland_win_data_update_wayland_state(data);
     }
 
-    wayland_win_data_release(data);
+    wayland_win_data_release_user(data);
 }
 
 static void wayland_configure_window(HWND hwnd)
@@ -817,7 +834,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     /* ownership is shared with the callers, the last caller to release
      * its reference will also destroy it and clear our pointer. */
 
-    if (!(data = wayland_win_data_get(hwnd))) return;
+    if (!(data = wayland_win_data_get_user(hwnd))) return;
 
     if (new_client != data->client_surface)
     {
@@ -833,7 +850,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
         }
     }
 
-    wayland_win_data_release(data);
+    wayland_win_data_release_user(data);
 }
 
 BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region)

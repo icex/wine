@@ -315,6 +315,10 @@ struct window_surface
     /* driver-specific fields here */
 };
 
+/* for drivers that call window functions while they hold a lock that they also need in a flush */
+W32KAPI void user_lock(void);
+W32KAPI void user_unlock(void);
+
 W32KAPI struct window_surface *window_surface_create( UINT size, const struct window_surface_funcs *funcs, HWND hwnd,
                                                       const RECT *rect, BITMAPINFO *info, HBITMAP bitmap );
 W32KAPI void window_surface_add_ref( struct window_surface *surface );
