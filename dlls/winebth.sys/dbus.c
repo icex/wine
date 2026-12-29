@@ -909,6 +909,8 @@ void *bluez_dbus_init( void )
     DBusError error;
     DBusConnection *connection;
 
+    /* Games that are saved can't have a connection that stays open, see wine/session_away.h. */
+    if (getenv( "FERESTRE_AWAY_DIR" )) return NULL;
     if (!load_dbus_functions()) return NULL;
 
     p_dbus_threads_init_default();

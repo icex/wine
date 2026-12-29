@@ -42,6 +42,7 @@
 #include "unixlib.h"
 
 #include "wine/debug.h"
+#include "wine/session_away.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
 
@@ -53,9 +54,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
     DO_FUNC(dbus_bus_get_private); \
     DO_FUNC(dbus_bus_remove_match); \
     DO_FUNC(dbus_connection_add_filter); \
+    DO_FUNC(dbus_connection_close); \
     DO_FUNC(dbus_connection_read_write_dispatch); \
     DO_FUNC(dbus_connection_remove_filter); \
     DO_FUNC(dbus_connection_send_with_reply_and_block); \
+    DO_FUNC(dbus_connection_set_exit_on_disconnect); \
+    DO_FUNC(dbus_connection_unref); \
     DO_FUNC(dbus_error_free); \
     DO_FUNC(dbus_error_init); \
     DO_FUNC(dbus_error_is_set); \
@@ -83,6 +87,7 @@ DBUS_FUNCS;
 
 static int udisks_timeout = -1;
 static DBusConnection *connection;
+static struct session_away session; /* see wine/session_away.h */
 
 static inline int starts_with( const char *str, const char *prefix )
 {
@@ -535,7 +540,7 @@ static DBusHandlerResult udisks_filter( DBusConnection *ctx, DBusMessage *msg, v
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
-void run_dbus_loop(void)
+static BOOL udisks_connect(void)
 {
     static const char udisks_match[] = "type='signal',"
                                        "interface='org.freedesktop.UDisks',"
@@ -546,36 +551,82 @@ void run_dbus_loop(void)
     static const char udisks2_match_properties[] = "type='signal',"
                                                    "interface='org.freedesktop.DBus.Properties'";
 
-
     DBusError error;
 
-    if (!load_dbus_functions()) return;
-
     p_dbus_error_init( &error );
-    if (!(connection = p_dbus_bus_get( DBUS_BUS_SYSTEM, &error )))
+    /* one that is shared can't be closed */
+    if (session.dir) connection = p_dbus_bus_get_private( DBUS_BUS_SYSTEM, &error );
+    else connection = p_dbus_bus_get( DBUS_BUS_SYSTEM, &error );
+    if (!connection)
     {
         WARN( "failed to get system dbus connection: %s\n", error.message );
         p_dbus_error_free( &error );
-        return;
+        return FALSE;
     }
+
+    if (session.dir) p_dbus_connection_set_exit_on_disconnect( connection, FALSE );
 
     /* first try UDisks2 */
 
     p_dbus_connection_add_filter( connection, udisks_filter, NULL, NULL );
     p_dbus_bus_add_match( connection, udisks2_match_interfaces, &error );
     p_dbus_bus_add_match( connection, udisks2_match_properties, &error );
-    if (udisks2_add_devices( NULL )) goto found;
+    if (udisks2_add_devices( NULL )) return TRUE;
     p_dbus_bus_remove_match( connection, udisks2_match_interfaces, &error );
     p_dbus_bus_remove_match( connection, udisks2_match_properties, &error );
 
     /* then try UDisks */
 
     p_dbus_bus_add_match( connection, udisks_match, &error );
-    if (udisks_enumerate_devices()) goto found;
+    if (udisks_enumerate_devices()) return TRUE;
     p_dbus_bus_remove_match( connection, udisks_match, &error );
     p_dbus_connection_remove_filter( connection, udisks_filter, NULL );
+    return TRUE;
+}
 
-found:
+static void close_connection( DBusConnection **conn )
+{
+    if (!*conn) return;
+    p_dbus_connection_close( *conn );
+    p_dbus_connection_unref( *conn );
+    *conn = NULL;
+}
+
+/* The same as run_dbus_loop, but the connection is closed when Ferestre asks for it. */
+static void run_dbus_session_loop(void)
+{
+    BOOL connected = FALSE;
+
+    for (;;)
+    {
+        if (session_away_asked( &session ))
+        {
+            close_connection( &connection );
+            connected = FALSE;
+            session_away_answer_once( &session, "devices", "away" );
+        }
+        else
+        {
+            if (!connected) udisks_connect();
+            connected = TRUE;
+            session_away_answer_once( &session, "devices", "here" );
+            if (connection)
+            {
+                if (!p_dbus_connection_read_write_dispatch( connection, SESSION_AWAY_POLL_MS ))
+                    close_connection( &connection );
+                continue;
+            }
+        }
+        usleep( SESSION_AWAY_POLL_MS * 1000 );
+    }
+}
+
+void run_dbus_loop(void)
+{
+    if (!load_dbus_functions()) return;
+
+    if (session_away_init( &session )) run_dbus_session_loop();
+    if (!udisks_connect()) return;
     while (p_dbus_connection_read_write_dispatch( connection, -1 )) /* nothing */ ;
 }
 
@@ -788,7 +839,11 @@ NTSTATUS dhcp_request( void *args )
     params->req->offset = params->req->size = 0;
     *params->ret_size = 0;
 
-    if (!(reply = dhcp4_config_option_request( params->unix_name, map_option(params->req->id), &value ))) return STATUS_SUCCESS;
+    if (!(reply = dhcp4_config_option_request( params->unix_name, map_option(params->req->id), &value )))
+    {
+        if (session.dir) close_connection( &dhcp_connection );
+        return STATUS_SUCCESS;
+    }
 
     switch (params->req->id)
     {
@@ -829,6 +884,7 @@ NTSTATUS dhcp_request( void *args )
     }
 
     p_dbus_message_unref( reply );
+    if (session.dir) close_connection( &dhcp_connection );
     *params->ret_size = ret;
     return STATUS_SUCCESS;
 }
