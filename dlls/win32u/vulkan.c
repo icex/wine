@@ -2866,6 +2866,36 @@ static VkResult win32u_vkWaitForPresent2KHR( VkDevice client_device, VkSwapchain
     return res;
 }
 
+/* With explicit sync the driver waits in the kernel for the desktop to be done with a picture, and hears
+ * nothing of the display: once that is gone, it would never end. A game that can be asked to let go of its
+ * display (see wine/session_away.h) waits in short steps instead, all others wait as they asked for. */
+static VkResult acquire_host_image( struct vulkan_device *device, struct swapchain *swapchain,
+                                    const VkAcquireNextImageInfoKHR *info, uint32_t *image_index )
+{
+    static int can_let_go = -1;
+    VkAcquireNextImageInfoKHR host = *info;
+    uint64_t left = info->timeout;
+    uint64_t step;
+    VkResult res;
+
+    if (can_let_go == -1) can_let_go = !!getenv( "FERESTRE_AWAY_DIR" );
+    step = can_let_go ? 100000000 /* 100 ms */ : UINT64_MAX;
+
+    do
+    {
+        if (swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+        host.timeout = min( left, step );
+        if (info->pNext || info->deviceMask) res = device->p_vkAcquireNextImage2KHR( device->host.device, &host, image_index );
+        else res = device->p_vkAcquireNextImageKHR( device->host.device, host.swapchain, host.timeout,
+                                                    host.semaphore, host.fence, image_index );
+        if (left != UINT64_MAX) left -= host.timeout;
+    } while (res == VK_TIMEOUT && left && can_let_go);
+
+    /* With a picture it goes on: showing that says it then. */
+    if (res && res != VK_SUBOPTIMAL_KHR && swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+    return res;
+}
+
 static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
                                                uint32_t *image_index )
 {
@@ -2881,9 +2911,7 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
     acquire_info_host.swapchain = swapchain->obj.host.swapchain;
     acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
     acquire_info_host.fence = fence ? fence->host.fence : 0;
-    if (swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
-    if (res < 0 && swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+    res = acquire_host_image( device, swapchain, &acquire_info_host, image_index );
 
     if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
     {
@@ -2909,15 +2937,16 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
     struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
+    VkAcquireNextImageInfoKHR acquire_info_host = {.sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR};
     struct surface *surface = swapchain->surface;
     RECT client_rect;
     VkResult res;
 
-    if (swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
-                                              semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
-                                              image_index );
-    if (res < 0 && swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+    acquire_info_host.swapchain = swapchain->obj.host.swapchain;
+    acquire_info_host.timeout = timeout;
+    acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
+    acquire_info_host.fence = fence ? fence->host.fence : 0;
+    res = acquire_host_image( device, swapchain, &acquire_info_host, image_index );
 
     if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
     {
