@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <dlfcn.h>
@@ -607,14 +608,13 @@ static void run_dbus_session_loop(void)
         }
         else
         {
-            if (!connected) udisks_connect();
-            connected = TRUE;
+            if (!connected) connected = udisks_connect();
             session_away_answer_once( &session, "devices", "here" );
             if (connection)
             {
-                if (!p_dbus_connection_read_write_dispatch( connection, SESSION_AWAY_POLL_MS ))
-                    close_connection( &connection );
-                continue;
+                if (p_dbus_connection_read_write_dispatch( connection, SESSION_AWAY_POLL_MS )) continue;
+                close_connection( &connection );
+                connected = FALSE;
             }
         }
         usleep( SESSION_AWAY_POLL_MS * 1000 );
@@ -829,7 +829,7 @@ static const char *map_option( unsigned option )
     }
 }
 
-NTSTATUS dhcp_request( void *args )
+static NTSTATUS do_dhcp_request( void *args )
 {
     const struct dhcp_request_params *params = args;
     DBusMessage *reply;
@@ -887,6 +887,19 @@ NTSTATUS dhcp_request( void *args )
     if (session.dir) close_connection( &dhcp_connection );
     *params->ret_size = ret;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS dhcp_request( void *args )
+{
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    NTSTATUS status;
+
+    if (!session.dir) return do_dhcp_request( args );
+    /* each closes the connection when it is done */
+    pthread_mutex_lock( &mutex );
+    status = do_dhcp_request( args );
+    pthread_mutex_unlock( &mutex );
+    return status;
 }
 #endif
 
