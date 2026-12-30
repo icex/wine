@@ -1044,6 +1044,41 @@ int wine_server_receive_fd( obj_handle_t *handle )
 }
 
 
+/***********************************************************************
+ *           server_discard_stale_fds
+ *
+ * A thread that was killed at process exit may have asked the server for a file
+ * descriptor and not have taken it. It would be taken for the next one that is
+ * asked for. Nobody else asks any more then: call this before asking.
+ */
+void server_discard_stale_fds(void)
+{
+    char cmsg_buffer[256];
+    obj_handle_t handle;
+    struct iovec vec = { .iov_base = &handle, .iov_len = sizeof(handle) };
+    struct cmsghdr *cmsg;
+    struct msghdr msghdr;
+    int ret;
+
+    if (!process_exiting) return;
+
+    for (;;)
+    {
+        memset( &msghdr, 0, sizeof(msghdr) );
+        msghdr.msg_iov        = &vec;
+        msghdr.msg_iovlen     = 1;
+        msghdr.msg_control    = cmsg_buffer;
+        msghdr.msg_controllen = sizeof(cmsg_buffer);
+
+        if ((ret = recvmsg( fd_socket, &msghdr, MSG_DONTWAIT )) < 0 && errno == EINTR) continue;
+        if (ret <= 0) return;
+        for (cmsg = CMSG_FIRSTHDR( &msghdr ); cmsg; cmsg = CMSG_NXTHDR( &msghdr, cmsg ))
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) close( *(int *)CMSG_DATA(cmsg) );
+        TRACE( "dropped the descriptor of handle %04x\n", handle );
+    }
+}
+
+
 /***********************************************************************/
 /* fd cache support */
 
@@ -1183,6 +1218,7 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
     ret = get_cached_fd( handle, &fd, type, &access, options );
     if (ret == STATUS_INVALID_HANDLE)
     {
+        server_discard_stale_fds();
         SERVER_START_REQ( get_handle_fd )
         {
             req->handle = wine_server_obj_handle( handle );

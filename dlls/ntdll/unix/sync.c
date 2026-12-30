@@ -670,6 +670,7 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync 
 {
     NTSTATUS ret;
 
+    server_discard_stale_fds();
     SERVER_START_REQ( get_inproc_sync_fd )
     {
         req->handle = wine_server_obj_handle( handle );
@@ -902,6 +903,7 @@ int get_inproc_alert_fd(void)
     if ((fd = data->alert_fd) < 0)
     {
         server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+        server_discard_stale_fds();
 
         SERVER_START_REQ( get_inproc_alert_fd )
         {
