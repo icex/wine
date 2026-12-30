@@ -2099,9 +2099,10 @@ static void pulse_session_timer_cb(pa_mainloop_api *api, pa_time_event *e, const
 
     if (session_away_asked(&session))
     {
-        pulse_coming_back = FALSE;
-        if (!pulse_away)
+        /* it can be asked again before everything was connected */
+        if (!pulse_away || pulse_coming_back)
             pulse_let_go();
+        pulse_coming_back = FALSE;
         session_away_answer_once(&session, "sound", "away");
     }
     else if (pulse_away && pulse_come_back())
