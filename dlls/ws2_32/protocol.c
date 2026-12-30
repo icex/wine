@@ -167,6 +167,8 @@ static BOOL eac_download_hack(void)
     return eac_download_hack_enabled;
 }
 
+static void fix_local_ipv4( const char *node, struct addrinfo *info );
+
 /***********************************************************************
  *      getaddrinfo   (ws2_32.@)
  */
@@ -220,6 +222,9 @@ int WINAPI getaddrinfo( const char *node, const char *service,
     }
 
     ret = do_getaddrinfo( node, service, hints, info );
+    if (!ret && node && hints && (hints->ai_family == AF_INET || hints->ai_family == AF_UNSPEC) &&
+        (hints->ai_flags & AI_ADDRCONFIG) && !(hints->ai_flags & (AI_NUMERICHOST | AI_DNS_ONLY)))
+        fix_local_ipv4( node, *info );
 
     if (ret && (!hints || !(hints->ai_flags & AI_NUMERICHOST)) && node)
     {
@@ -821,15 +826,11 @@ static int __cdecl compare_routes_by_metric_asc( const void *left, const void *r
  * from highest routing priority to lowest routing priority. This
  * functionality is inferred from the description for obtaining local
  * IP addresses given in the Knowledge Base Article Q160215.
- *
- * Please note that the returned hostent is only freed when the thread
- * closes and is replaced if another hostent is requested.
  */
-static struct hostent *get_local_ips( char *hostname )
+static struct route *get_local_routes( int *count )
 {
     int numroutes = 0, i, j, default_routes = 0, matched_routes = 0;
     IP_ADAPTER_INFO *adapters = NULL, *k;
-    struct hostent *hostlist = NULL;
     MIB_IPFORWARDTABLE *routes = NULL;
     struct route *route_addrs = NULL, *new_route_addrs;
     DWORD adap_size, route_size, n;
@@ -920,17 +921,6 @@ static struct hostent *get_local_ips( char *hostname )
             }
         }
     }
-    /* Allocate a hostent and enough memory for all the IPs,
-     * including the NULL at the end of the list.
-     */
-    hostlist = create_hostent( hostname, 1, 0, numroutes+1, sizeof(struct in_addr) );
-    if (hostlist == NULL)
-        goto cleanup;
-    hostlist->h_addr_list[numroutes] = NULL;
-    hostlist->h_aliases[0] = NULL;
-    hostlist->h_addrtype = AF_INET;
-    hostlist->h_length = sizeof(struct in_addr);
-
     /* Reorder the entries before placing them in the host list. Windows expects
      * the IP list in order from highest priority to lowest (the critical thing
      * is that most applications expect the first IP to be the default route).
@@ -938,13 +928,72 @@ static struct hostent *get_local_ips( char *hostname )
     if (numroutes > 1)
         qsort( route_addrs, numroutes, sizeof(struct route), compare_routes_by_metric_asc );
 
-    for (i = 0; i < numroutes; i++)
-        *(struct in_addr *)hostlist->h_addr_list[i] = route_addrs[i].addr;
+    *count = numroutes;
+    free( adapters );
+    free( routes );
+    return route_addrs;
 
 cleanup:
     free( route_addrs );
     free( adapters );
     free( routes );
+    return NULL;
+}
+
+/* Linux hosts files often assign the machine name a loopback alias.
+ * For a configured IPv4 self lookup use the same preferred interface
+ * as gethostbyname. Leave explicit addresses and mixed answers alone. */
+static void fix_local_ipv4( const char *node, struct addrinfo *info )
+{
+    char hostname[256];
+    struct gethostname_params params = { hostname, sizeof(hostname) };
+    struct route *routes;
+    struct addrinfo *ai;
+    int count, i;
+
+    if (!info || !stricmp( node, "localhost" )) return;
+    for (ai = info; ai; ai = ai->ai_next)
+        if (ai->ai_family != AF_INET || ai->ai_addrlen < sizeof(struct sockaddr_in) ||
+            ((struct sockaddr_in *)ai->ai_addr)->sin_addr.S_un.S_un_b.s_b1 != 127) return;
+
+    if (WS_CALL( gethostname, &params ) || stricmp( node, hostname )) return;
+    if (!(routes = get_local_routes( &count ))) return;
+    for (i = 0; i < count; ++i)
+    {
+        if (!routes[i].addr.s_addr || routes[i].addr.s_addr == INADDR_NONE ||
+            routes[i].addr.S_un.S_un_b.s_b1 == 127) continue;
+        for (ai = info; ai; ai = ai->ai_next)
+            ((struct sockaddr_in *)ai->ai_addr)->sin_addr = routes[i].addr;
+        break;
+    }
+    free( routes );
+}
+
+/* The returned hostent is only freed when the thread closes and is replaced
+ * if another hostent is requested. */
+static struct hostent *get_local_ips( char *hostname )
+{
+    struct hostent *hostlist;
+    struct route *route_addrs;
+    int numroutes, i;
+
+    if (!(route_addrs = get_local_routes( &numroutes ))) return NULL;
+    /* Allocate a hostent and enough memory for all the IPs,
+     * including the NULL at the end of the list.
+     */
+    hostlist = create_hostent( hostname, 1, 0, numroutes+1, sizeof(struct in_addr) );
+    if (hostlist == NULL)
+        goto done;
+    hostlist->h_addr_list[numroutes] = NULL;
+    hostlist->h_aliases[0] = NULL;
+    hostlist->h_addrtype = AF_INET;
+    hostlist->h_length = sizeof(struct in_addr);
+
+    for (i = 0; i < numroutes; i++)
+        *(struct in_addr *)hostlist->h_addr_list[i] = route_addrs[i].addr;
+
+done:
+    free( route_addrs );
     return hostlist;
 }
 

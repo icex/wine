@@ -2228,6 +2228,40 @@ static BOOL ipv6_found(ADDRINFOA *addr)
     return FALSE;
 }
 
+static void test_local_addrconfig(void)
+{
+    static const int families[] = { AF_INET, AF_UNSPEC };
+    struct addrinfo hints = {0}, *result, *ai;
+    struct hostent *host;
+    char name[256];
+    unsigned int i;
+    int ret;
+
+    if (gethostname(name, sizeof(name)) || !stricmp(name, "localhost")) return;
+    host = gethostbyname(name);
+    if (!host || !host->h_addr_list[0] || !host->h_addr_list[0][0] ||
+        host->h_addr_list[0][0] == 127) return;
+
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_ADDRCONFIG;
+    for (i = 0; i < ARRAY_SIZE(families); ++i)
+    {
+        hints.ai_family = families[i];
+        ret = getaddrinfo(name, "27012", &hints, &result);
+        ok(!ret, "family %d: getaddrinfo failed %d\n", families[i], ret);
+        if (ret) continue;
+        for (ai = result; ai; ai = ai->ai_next)
+        {
+            struct sockaddr_in *addr = (struct sockaddr_in *)ai->ai_addr;
+            if (ai->ai_family != AF_INET) break;
+            ok(addr->sin_port == htons(27012), "unexpected port %u\n", ntohs(addr->sin_port));
+            if (addr->sin_addr.S_un.S_un_b.s_b1 != 127) break;
+        }
+        ok(!!ai, "family %d: local hostname returned only IPv4 loopback addresses\n", families[i]);
+        freeaddrinfo(result);
+    }
+}
+
 static void test_getaddrinfo(void)
 {
     int i, ret;
@@ -3200,6 +3234,7 @@ START_TEST( protocol )
     test_GetAddrInfoW();
     test_GetAddrInfoExW();
     test_getaddrinfo();
+    test_local_addrconfig();
 
     test_dns();
     test_gethostbyname();
