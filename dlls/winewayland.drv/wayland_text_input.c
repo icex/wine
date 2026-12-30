@@ -240,18 +240,13 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
     int cursor_x, cursor_y, cursor_width, cursor_height;
     TRACE("hwnd %p, rect %s.\n", hwnd, wine_dbgstr_rect(&rect));
 
-    pthread_mutex_lock(&text_input->mutex);
-
-    if (!text_input->zwp_text_input_v3 || hwnd != text_input->focused_hwnd)
-        goto err;
-
-    if (!(data = wayland_win_data_get(hwnd)))
-        goto err;
+    /* first the lock of the windows, as where a surface is destroyed */
+    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
 
     if (!(surface = data->wayland_surface))
     {
         wayland_win_data_release(data);
-        goto err;
+        return FALSE;
     }
 
     wayland_surface_coords_from_window(surface,
@@ -264,14 +259,17 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
             &cursor_width, &cursor_height);
     wayland_win_data_release(data);
 
+    pthread_mutex_lock(&text_input->mutex);
+    if (!text_input->zwp_text_input_v3 || hwnd != text_input->focused_hwnd)
+    {
+        pthread_mutex_unlock(&text_input->mutex);
+        return FALSE;
+    }
+
     zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3,
             cursor_x, cursor_y, cursor_width, cursor_height);
     zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
 
     pthread_mutex_unlock(&text_input->mutex);
     return TRUE;
-
-err:
-    pthread_mutex_unlock(&text_input->mutex);
-    return FALSE;
 }
