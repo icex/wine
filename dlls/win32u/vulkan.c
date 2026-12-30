@@ -2842,44 +2842,66 @@ static BOOL swapchain_is_lost( struct swapchain *swapchain )
     return !!ReadAcquire( &swapchain->host->client->lost );
 }
 
+/* With explicit sync the driver waits in the kernel for the desktop to be done with a picture, and hears
+ * nothing of the display: once that is gone, it would never end. A game that can be asked to let go of its
+ * display (see wine/session_away.h) waits in short steps instead, all others wait as they asked for. */
+static uint64_t get_wait_step(void)
+{
+    static int can_let_go = -1;
+
+    if (can_let_go == -1) can_let_go = !!getenv( "FERESTRE_AWAY_DIR" );
+    return can_let_go ? 100000000 /* 100 ms */ : UINT64_MAX;
+}
+
+static VkResult swapchain_result( struct swapchain *swapchain, VkResult res )
+{
+    if (!res || res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_DEVICE_LOST) return res;
+    return swapchain_is_lost( swapchain ) ? VK_ERROR_OUT_OF_DATE_KHR : res;
+}
+
 static VkResult win32u_vkWaitForPresentKHR( VkDevice client_device, VkSwapchainKHR client_swapchain, uint64_t id, uint64_t timeout )
 {
     struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
+    uint64_t left = timeout, step = get_wait_step(), now;
     VkResult res;
 
-    if (swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    res = device->p_vkWaitForPresentKHR( device->host.device, swapchain->obj.host.swapchain, id, timeout );
-    if (res && swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    return res;
+    do
+    {
+        if (swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+        now = min( left, step );
+        res = device->p_vkWaitForPresentKHR( device->host.device, swapchain->obj.host.swapchain, id, now );
+        if (left != UINT64_MAX) left -= now;
+    } while (res == VK_TIMEOUT && left && step != UINT64_MAX);
+
+    return swapchain_result( swapchain, res );
 }
 
 static VkResult win32u_vkWaitForPresent2KHR( VkDevice client_device, VkSwapchainKHR client_swapchain, const VkPresentWait2InfoKHR *info )
 {
     struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
+    uint64_t left = info->timeout, step = get_wait_step();
+    VkPresentWait2InfoKHR host = *info;
     VkResult res;
 
-    if (swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    res = device->p_vkWaitForPresent2KHR( device->host.device, swapchain->obj.host.swapchain, info );
-    if (res && swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    return res;
+    do
+    {
+        if (swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+        host.timeout = min( left, step );
+        res = device->p_vkWaitForPresent2KHR( device->host.device, swapchain->obj.host.swapchain, &host );
+        if (left != UINT64_MAX) left -= host.timeout;
+    } while (res == VK_TIMEOUT && left && step != UINT64_MAX);
+
+    return swapchain_result( swapchain, res );
 }
 
-/* With explicit sync the driver waits in the kernel for the desktop to be done with a picture, and hears
- * nothing of the display: once that is gone, it would never end. A game that can be asked to let go of its
- * display (see wine/session_away.h) waits in short steps instead, all others wait as they asked for. */
 static VkResult acquire_host_image( struct vulkan_device *device, struct swapchain *swapchain,
                                     const VkAcquireNextImageInfoKHR *info, uint32_t *image_index )
 {
-    static int can_let_go = -1;
     VkAcquireNextImageInfoKHR host = *info;
-    uint64_t left = info->timeout;
-    uint64_t step;
+    uint64_t left = info->timeout, step = get_wait_step();
     VkResult res;
-
-    if (can_let_go == -1) can_let_go = !!getenv( "FERESTRE_AWAY_DIR" );
-    step = can_let_go ? 100000000 /* 100 ms */ : UINT64_MAX;
 
     do
     {
@@ -2889,11 +2911,10 @@ static VkResult acquire_host_image( struct vulkan_device *device, struct swapcha
         else res = device->p_vkAcquireNextImageKHR( device->host.device, host.swapchain, host.timeout,
                                                     host.semaphore, host.fence, image_index );
         if (left != UINT64_MAX) left -= host.timeout;
-    } while (res == VK_TIMEOUT && left && can_let_go);
+    } while (res == VK_TIMEOUT && left && step != UINT64_MAX);
 
     /* With a picture it goes on: showing that says it then. */
-    if (res && res != VK_SUBOPTIMAL_KHR && swapchain_is_lost( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    return res;
+    return swapchain_result( swapchain, res );
 }
 
 static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
