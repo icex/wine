@@ -834,6 +834,9 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
         scale = 1.0;
     }
 
+    /* Reading the cursor takes the lock of win32u. A thread that moves a window has that one
+     * already when it needs ours, so it goes first here too. */
+    user_lock();
     pthread_mutex_lock(&pointer->mutex);
     if (pointer->focused_hwnd == hwnd)
     {
@@ -857,6 +860,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
         reapply_clip = TRUE;
     }
     pthread_mutex_unlock(&pointer->mutex);
+    user_unlock();
 
     /* Reapply cursor clip since cursor visibility affects pointer constraint
      * behavior. */
