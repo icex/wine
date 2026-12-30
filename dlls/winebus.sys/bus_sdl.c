@@ -496,15 +496,13 @@ static void sdl_device_stop(struct unix_device *iface)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
 
-    if (sdl_device_enter(impl))
+    pthread_mutex_lock(&sdl_cs);
+    if (!impl->lost)
     {
         pSDL_JoystickClose(impl->sdl_joystick);
         if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
         if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
-        sdl_device_leave();
     }
-
-    pthread_mutex_lock(&sdl_cs);
     impl->started = FALSE;
     list_remove(&impl->unix_device.entry);
     pthread_mutex_unlock(&sdl_cs);
@@ -667,7 +665,8 @@ static NTSTATUS sdl_device_physical_effect_control(struct unix_device *iface, BY
 
     TRACE("iface %p, index %u, control %04x, iterations %u.\n", iface, index, control, iterations);
 
-    if (control == PID_USAGE_OP_EFFECT_START_SOLO) sdl_device_stop_effects(impl);
+    /* one that the device did not take does not stop the others; without a device that is not known */
+    if (control == PID_USAGE_OP_EFFECT_START_SOLO && (impl->effect_ids[index] >= 0 || impl->lost)) sdl_device_stop_effects(impl);
     if (impl->effects) impl->effects[index].iterations = control == PID_USAGE_OP_EFFECT_STOP ? 0 : iterations;
 
     if (!sdl_device_enter(impl)) return STATUS_SUCCESS;

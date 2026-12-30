@@ -125,6 +125,8 @@ struct hidraw_device
 {
     struct base_device base;
     struct hidraw_report_descriptor *descriptor; /* only if it can be let go of */
+    BYTE report_id;  /* the first byte of the last report, that is its ID if the device has any */
+    int report_size;
 };
 
 static inline struct hidraw_device *hidraw_impl_from_unix_device(struct unix_device *iface)
@@ -298,6 +300,8 @@ static void hidraw_device_destroy(struct unix_device *iface)
 {
     struct hidraw_device *impl = hidraw_impl_from_unix_device(iface);
 
+    /* one that was never started is not closed by the loop */
+    if (impl->base.device_fd != -1) close(impl->base.device_fd);
     udev_device_unref(impl->base.udev_device);
     free(impl->descriptor);
 }
@@ -373,7 +377,41 @@ static void hidraw_device_read_report(struct unix_device *iface)
     else if (size == 0)
         TRACE("Failed to read report\n");
     else
+    {
+        impl->report_id = report_buffer[0];
+        impl->report_size = size;
         bus_event_queue_input_report(&event_queue, iface, buff, size);
+    }
+}
+
+static BOOL has_report_ids(const struct hidraw_report_descriptor *descriptor)
+{
+    unsigned int i, item;
+
+    for (i = 0; i < descriptor->size; i += item)
+    {
+        BYTE tag = descriptor->value[i];
+        if ((tag & 0xfc) == 0x84) return TRUE;
+        if (tag == 0xfe) item = 3 + (i + 1 < descriptor->size ? descriptor->value[i + 1] : 0);
+        else item = 1 + ((tag & 3) == 3 ? 4 : (tag & 3));
+    }
+    return FALSE;
+}
+
+/* What is pressed on it now, after it was let go of: many only tell when something changes. */
+static void hidraw_device_read_state(struct unix_device *iface)
+{
+#ifdef HIDIOCGINPUT
+    struct hidraw_device *impl = hidraw_impl_from_unix_device(iface);
+    BYTE report[1024] = {0};
+    int size;
+
+    if (!impl->descriptor || !impl->report_size) return;
+    if (has_report_ids(impl->descriptor)) report[0] = impl->report_id;
+    size = ioctl(impl->base.device_fd, HIDIOCGINPUT(impl->report_size), report);
+    TRACE("report %#x, size %d, before %d\n", impl->report_id, size, impl->report_size);
+    if (size == impl->report_size) bus_event_queue_input_report(&event_queue, iface, report, size);
+#endif
 }
 #endif
 
@@ -1040,6 +1078,7 @@ static BOOL set_report_from_event(struct unix_device *iface, struct input_event 
 static void lnxev_device_destroy(struct unix_device *iface)
 {
     struct lnxev_device *impl = lnxev_impl_from_unix_device(iface);
+    if (impl->base.device_fd != -1) close(impl->base.device_fd);
     udev_device_unref(impl->base.udev_device);
 }
 
@@ -1549,6 +1588,9 @@ static BOOL take_device_back(struct udev_device *dev, int fd, const char *devnod
         impl->udev_device = udev_device_ref(dev);
         strcpy(impl->devnode, devnode);
         impl->lost = FALSE;
+#ifdef HAVE_LINUX_HIDRAW_H
+        if (desc->is_hidraw) hidraw_device_read_state(&impl->unix_device);
+#endif
 #ifdef HAS_PROPER_INPUT_HEADER
         if (!desc->is_hidraw) lnxev_device_read_state(&impl->unix_device);
 #endif
@@ -2384,6 +2426,8 @@ NTSTATUS udev_bus_wait(void *args)
         memcpy(pfd, poll_fds, poll_count * sizeof(*pfd));
         count = poll_count;
         close_count = 0;
+        /* there is nothing to read from those that did not come back */
+        for (i = 2; i < count; ++i) if (poll_devs[i]->lost) pfd[i].fd = -1;
         pthread_mutex_unlock(&udev_cs);
 
         if (session.dir) poll(pfd, udev_away ? 2 : count, SESSION_AWAY_POLL_MS);
