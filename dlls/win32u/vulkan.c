@@ -2746,7 +2746,15 @@ again:
             FIXME( "Swapchain does not support required VK_IMAGE_USAGE_STORAGE_BIT\n" );
 
         swapchain->host_extents = capabilities.minImageExtent;
-        create_info_host.imageExtent = capabilities.minImageExtent;
+        /* Where the surface takes the size of its images, as with Wayland, the smallest is 1x1. */
+        if (capabilities.currentExtent.width == UINT32_MAX &&
+            get_surface_rect( surface->hwnd, &client_rect, swapchain->fshack_dpi ))
+        {
+            VkExtent2D min_extent = capabilities.minImageExtent, max_extent = capabilities.maxImageExtent;
+            swapchain->host_extents.width = min( max( (UINT)client_rect.right, min_extent.width ), max_extent.width );
+            swapchain->host_extents.height = min( max( (UINT)client_rect.bottom, min_extent.height ), max_extent.height );
+        }
+        create_info_host.imageExtent = swapchain->host_extents;
         create_info_host.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
         create_info_host.imageUsage = VK_IMAGE_USAGE_STORAGE_BIT;
 
