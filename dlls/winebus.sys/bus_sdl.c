@@ -1179,7 +1179,7 @@ static void sdl_add_device(unsigned int index)
         desc.is_gamepad = (axis_count == 6  && button_count >= 14);
     }
 
-    strcpy(buffer, product);
+    snprintf(buffer, ARRAY_SIZE(buffer), "%s", product);
     ntdll_umbstowcs(buffer, strlen(buffer) + 1, desc.product, ARRAY_SIZE(desc.product));
     if (back_since && sdl_take_back(&desc, joystick, controller, id)) return;
 
@@ -1188,7 +1188,7 @@ static void sdl_add_device(unsigned int index)
     {
         NTSTATUS status;
 
-        if (!axis_offset) strcpy(buffer, product);
+        if (!axis_offset) snprintf(buffer, ARRAY_SIZE(buffer), "%s", product);
         else snprintf(buffer, ARRAY_SIZE(buffer), "%s %d", product, axis_offset / 6);
         ntdll_umbstowcs(buffer, strlen(buffer) + 1, desc.product, ARRAY_SIZE(desc.product));
 
