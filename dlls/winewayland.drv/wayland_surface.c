@@ -1379,7 +1379,10 @@ static void wayland_client_surface_update(struct client_surface *client)
     wayland_enter();
     if (!client->lost && (data = wayland_win_data_get_user(hwnd)))
     {
-        if (toplevel && NtUserIsWindowVisible(hwnd))
+        /* A window can have several, and one that is no longer presented to would cover the other. */
+        if (!data->client_surface) data->client_surface = surface;
+
+        if (toplevel && NtUserIsWindowVisible(hwnd) && data->client_surface == surface)
             wayland_client_surface_attach(surface, toplevel);
         else
             wayland_client_surface_attach(surface, NULL);
